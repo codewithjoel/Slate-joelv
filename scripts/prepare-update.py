@@ -11,8 +11,8 @@ import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-REPO='abdializ/Slate'
-ACCOUNT='dev.slate.browser'
+REPO='codewithjoel/Slate-joelv'
+ACCOUNT='codewithjoel.slate'
 
 def prepare(app, output, sparkle, notes):
     app=app.resolve(); output=output.resolve(); sparkle=sparkle.resolve()

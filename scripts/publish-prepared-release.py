@@ -16,7 +16,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
 
-REPOSITORY = 'abdializ/Slate'
+REPOSITORY = 'codewithjoel/Slate-joelv'
 
 def validate(root):
     payload = root / '.release'

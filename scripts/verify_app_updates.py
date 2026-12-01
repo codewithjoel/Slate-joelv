@@ -15,7 +15,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 NS='http://www.andymatuschak.org/xml-namespaces/sparkle'
-ACCOUNT='dev.slate.browser'
+ACCOUNT='codewithjoel.slate'
 
 def run_command(args,**kwargs):
     return subprocess.run([str(x) for x in args],check=True,capture_output=True,**kwargs)
@@ -62,7 +62,9 @@ def verify(app,sparkle,log_path,screenshot):
             info=stage(staged,identifier)
             if install:
                 new=case_root/'new/Slate.app';new.parent.mkdir()
-                new_info=stage(new,identifier,'20261031.2')
+                parts=info['CFBundleVersion'].split('.')
+                next_build='.'.join(parts[:-1]+[str(int(parts[-1])+1)])
+                new_info=stage(new,identifier,next_build)
                 archive=web/f'{case}.zip'
                 run_command(['/usr/bin/ditto','--norsrc','--noextattr','-c','-k','--keepParent',new,archive])
                 feed(feed_path,new_info['CFBundleVersion'],new_info['CFBundleShortVersionString'],archive)
@@ -92,7 +94,7 @@ def verify(app,sparkle,log_path,screenshot):
                     deadline=time.monotonic()+15
                     while time.monotonic()<deadline:
                         try:
-                            if plistlib.loads((staged/'Contents/Info.plist').read_bytes())['CFBundleVersion']=='20261031.2': break
+                            if plistlib.loads((staged/'Contents/Info.plist').read_bytes())['CFBundleVersion']==next_build: break
                         except FileNotFoundError:pass
                         time.sleep(.1)
                     else:raise AssertionError('The temporary app was not replaced by Sparkle')
@@ -112,13 +114,13 @@ def verify(app,sparkle,log_path,screenshot):
                 if 'process' in locals() and process.poll() is None: process.kill();process.wait()
                 subprocess.run(['/usr/bin/defaults','delete',identifier],capture_output=True)
         try:
-            commands=['checkupdater ready 0 0','updaterprefs 1 1','checkupdater ready 1 1','updaterprefs 0 1','checkupdater ready 0 0',
+            commands=['sleep 0.8','checkupdater ready 0 0','updaterprefs 1 1','checkupdater ready 1 1','updaterprefs 0 1','checkupdater ready 0 0',
                       'updaterprefs 1 0','checkupdater ready 1 0','updatercheck','sleep 1','checkupdater up-to-date 1 0']
             if screenshot:commands += [f'snapsettings {screenshot}']
             commands += ['quit']
             checks=launch('current',commands,web/'current.xml')
-            checks+=launch('tampered',['updatercheck','sleep 1','checkupdater check-failed 0 0','quit'],web/'tampered.xml',tamper=True)
-            commands=['updatercheck','sleep 1','checkupdater update-available 0 0']
+            checks+=launch('tampered',['sleep 0.8','updatercheck','sleep 1','checkupdater check-failed 0 0','quit'],web/'tampered.xml',tamper=True)
+            commands=['sleep 0.8','updatercheck','sleep 1','checkupdater update-available 0 0']
             for _ in range(10):commands += ['updaterinstall','sleep 0.5']
             commands += ['quit']
             checks+=launch('install',commands,web/'install.xml',install=True)

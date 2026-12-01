@@ -15,7 +15,7 @@ class ReleaseCleanupTests(unittest.TestCase):
   self.manifest=dict(version='0.4.0',source_sha='b'*40,sha256='c'*64)
   self.release=dict(draft=False,prerelease=False,target_commitish='b'*40,assets=[dict(name='Slate-0.4.0.zip',digest='sha256:'+'c'*64),dict(name='appcast.xml',digest='sha256:'+hashlib.sha256(self.feed.read_bytes()).hexdigest())])
   self.pulls=[];self.ref={'object':{'sha':self.sha}}
-  self.env=patch.dict(os.environ,{'GITHUB_REPOSITORY':'abdializ/Slate','GITHUB_REF':'refs/heads/release/v0.4.0','GITHUB_SHA':self.sha})
+  self.env=patch.dict(os.environ,{'GITHUB_REPOSITORY':'codewithjoel/Slate-joelv','GITHUB_REF':'refs/heads/release/v0.4.0','GITHUB_SHA':self.sha})
   self.env.start();self.addCleanup(self.env.stop)
   def answer(args,**kwargs):
    path=args[-1]
@@ -31,7 +31,7 @@ class ReleaseCleanupTests(unittest.TestCase):
   self.delete.assert_not_called()
  def test_success_deletes_only_exact_release_head(self):
   publisher.remove_published_branch(self.manifest,self.feed)
-  self.delete.assert_called_once_with(['gh','api','--method','DELETE','repos/abdializ/Slate/git/refs/heads/release/v0.4.0'],check=True)
+  self.delete.assert_called_once_with(['gh','api','--method','DELETE','repos/codewithjoel/Slate-joelv/git/refs/heads/release/v0.4.0'],check=True)
  def test_never_delete_main(self):
   os.environ['GITHUB_REF']='refs/heads/main';self.reject();self.get.assert_not_called()
  def test_never_delete_other_repository(self):

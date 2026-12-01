@@ -7,6 +7,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/Sparkle.cmake")
 
 add_executable(Slate MACOSX_BUNDLE
   main.mm
+  tab_group_suggestions.mm
   window_chrome_layout.mm
   tab_switcher.mm
   app_updater.mm
@@ -133,7 +134,7 @@ add_custom_command(TARGET Slate POST_BUILD
   COMMAND /bin/bash "${PROJECT_SOURCE_DIR}/scripts/codesign.sh" "$<TARGET_BUNDLE_DIR:Slate>"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/Release"
   COMMAND ${CMAKE_COMMAND} -E rm -rf "${CMAKE_CURRENT_BINARY_DIR}/Release/Slate.app"
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "$<TARGET_BUNDLE_DIR:Slate>" "${CMAKE_CURRENT_BINARY_DIR}/Release/Slate.app"
+  COMMAND /usr/bin/ditto --norsrc --noextattr "$<TARGET_BUNDLE_DIR:Slate>" "${CMAKE_CURRENT_BINARY_DIR}/Release/Slate.app"
   VERBATIM
 )
 

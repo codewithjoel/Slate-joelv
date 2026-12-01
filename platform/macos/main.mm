@@ -1,3 +1,4 @@
+#include "tab_group_suggestions.h"
 // File purpose: Starts Slate and coordinates native browser windows, tabs, split layouts, Spaces,
 // navigation, media, and persistence. Objective-C++ lets this file manipulate C++ TabModel state
 // and AppKit/WebKit objects together. The logical model and the runtimes collection have different
@@ -1050,6 +1051,9 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (void)toggleGroupCollapsed:(NSString*)groupId;
 - (NSMenu*)groupMenu:(NSString*)groupId;
 - (void)newTabGroup:(id)sender;
+- (NSMenu*)groupPickMenuForTab:(TabId)identifier;
+- (void)autoNameTabGroup:(NSMenuItem*)sender;
+- (void)groupTabsByWebsite:(id)sender;
 - (void)switchSpaceToId:(NSString*)newSpaceId;
 - (void)switchNextSpace;
 - (void)switchPreviousSpace;
@@ -8713,6 +8717,10 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   NSMenuItem* mute = [menu addItemWithTitle:@"Mute Tab" action:@selector(toggleTabMuteItem:) keyEquivalent:@""];
   mute.target = self; mute.representedObject = @(identifier);
  }
+ NSMenuItem* grouping=[menu addItemWithTitle:@"Move to Group" action:nil keyEquivalent:@""];
+ grouping.submenu=[self groupPickMenuForTab:identifier];
+ NSMenuItem* organize=[menu addItemWithTitle:@"Group Tabs by Website" action:@selector(groupTabsByWebsite:) keyEquivalent:@""];
+ organize.target=self;
  [menu addItem:[NSMenuItem separatorItem]];
  if(!workspace.member(identifier)) {
   if(workspace.visible_for(model.selected()) && !workspace.is_full()) {
@@ -10818,20 +10826,23 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  return menu;
 }
 - (NSMenu*)groupPickMenu {
+ return [self groupPickMenuForTab:[self activeBrowserTab]];
+}
+- (NSMenu*)groupPickMenuForTab:(TabId)identifier {
  NSMenu* menu=[[NSMenu alloc] init];
  NSMenuItem* none=[menu addItemWithTitle:@"None" action:@selector(assignTabGroup:) keyEquivalent:@""];
- none.target=self; none.representedObject=@"";
- const auto* tab=model.find(model.selected());
+ none.target=self; none.representedObject=@{@"tab":@(identifier),@"group":@""};
+ const auto* tab=model.find(identifier);
  none.state=tab && tab->group_id.empty() ? NSControlStateValueOn : NSControlStateValueOff;
  if(!model.groups().empty()) [menu addItem:[NSMenuItem separatorItem]];
  for(const auto& group:model.groups()) {
   NSMenuItem* item=[menu addItemWithTitle:Text(group.title) action:@selector(assignTabGroup:) keyEquivalent:@""];
-  item.target=self; item.representedObject=Text(group.id);
+  item.target=self; item.representedObject=@{@"tab":@(identifier),@"group":Text(group.id)};
   item.state=tab && tab->group_id==group.id ? NSControlStateValueOn : NSControlStateValueOff;
  }
  [menu addItem:[NSMenuItem separatorItem]];
  NSMenuItem* create=[menu addItemWithTitle:@"New Group…" action:@selector(newTabGroup:) keyEquivalent:@""];
- create.target=self;
+ create.target=self; create.representedObject=@(identifier);
  return menu;
 }
 - (NSMenu*)groupMenu:(NSString*)groupId {
@@ -10839,6 +10850,8 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  const auto* group=model.find_group(groupId.UTF8String ?: "");
  NSMenuItem* rename=[menu addItemWithTitle:@"Rename Group…" action:@selector(renameTabGroup:) keyEquivalent:@""];
  rename.target=self; rename.representedObject=groupId;
+ NSMenuItem* automatic=[menu addItemWithTitle:@"Name from Tabs" action:@selector(autoNameTabGroup:) keyEquivalent:@""];
+ automatic.target=self; automatic.representedObject=groupId;
  NSMenuItem* fold=[menu addItemWithTitle:(group && group->collapsed) ? @"Show Tabs" : @"Hide Tabs" action:@selector(toggleNamedGroup:) keyEquivalent:@""];
  fold.target=self; fold.representedObject=groupId;
  NSMenuItem* remove=[menu addItemWithTitle:@"Delete Group" action:@selector(deleteTabGroup:) keyEquivalent:@""];
@@ -10846,8 +10859,15 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  return menu;
 }
 - (void)assignTabGroup:(NSMenuItem*)sender {
- NSString* groupId=[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
- if(!model.set_tab_group(model.selected(), groupId.UTF8String ?: "")) return;
+ NSDictionary* selection=[sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+ if(!selection) return;
+ const TabId identifier=[selection[@"tab"] unsignedLongLongValue];
+ NSString* groupId=selection[@"group"];
+ if(!model.set_tab_group(identifier, groupId.UTF8String ?: "")) return;
+ if(groupId.length) {
+  model.pin(identifier,false);
+  model.set_group_collapsed(groupId.UTF8String,false);
+ }
  [self refresh]; [self scheduleSave];
 }
 - (void)toggleGroupCollapsed:(NSString*)groupId {
@@ -10863,21 +10883,58 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self toggleGroupCollapsed:[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @""];
 }
 - (void)newTabGroup:(id)sender {
+ const TabId identifier=([sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:NSNumber.class])
+  ? [[sender representedObject] unsignedLongLongValue] : [self activeBrowserTab];
+ const auto* tab=model.find(identifier);
+ if(!tab || model.closing(identifier)) return;
+ const std::string suggestion=slate::suggested_group_title({*tab});
+ NSString* spaceId=[self.spacesManager.currentSpaceId copy];
  NSAlert* alert=[[NSAlert alloc] init];
  alert.messageText=@"New tab group";
- alert.informativeText=@"Name this group. The current tab moves into it.";
+ alert.informativeText=@"A name is suggested from this tab. Keep it or enter your own.";
  NSTextField* field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,220,24)];
- field.stringValue=@"Group";
+ field.stringValue=Text(suggestion);
  alert.accessoryView=field;
  [alert addButtonWithTitle:@"Create"]; [alert addButtonWithTitle:@"Cancel"];
  [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
   if(response!=NSAlertFirstButtonReturn || self.quitting) return;
   try {
-   const auto id=model.add_group(field.stringValue.UTF8String ?: "Group");
-   model.set_tab_group(model.selected(), id);
+   if(![spaceId isEqualToString:self.spacesManager.currentSpaceId] || !model.find(identifier) || model.closing(identifier)) return;
+   const auto id=model.add_group(field.stringValue.length ? std::string(field.stringValue.UTF8String) : suggestion);
+   model.set_tab_group(identifier, id);
+   model.pin(identifier,false);
    [self refresh]; [self scheduleSave];
   } catch(const std::exception&) { NSBeep(); }
  }];
+}
+- (void)autoNameTabGroup:(NSMenuItem*)sender {
+ NSString* groupId=[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
+ std::vector<slate::Tab> members;
+ for(const auto& tab:model.tabs()) if(tab.group_id==(groupId.UTF8String ?: "")) members.push_back(tab);
+ if(members.empty()) return;
+ if(model.rename_group(groupId.UTF8String,slate::suggested_group_title(members))) {
+  [self refresh]; [self scheduleSave];
+ }
+}
+- (void)groupTabsByWebsite:(id)sender {
+ std::set<TabId> excluded;
+ for(const auto& tab:model.tabs()) if(self.detachedTabs[@(tab.id)]) excluded.insert(tab.id);
+ const auto suggestions=slate::suggest_website_groups(model,excluded);
+ if(suggestions.empty() || model.groups().size()+suggestions.size()>50) {
+  NSAlert* alert=[[NSAlert alloc] init];
+  alert.messageText=suggestions.empty() ? @"No matching tabs to group" : @"Too many groups";
+  alert.informativeText=suggestions.empty()
+   ? @"Open two or more ungrouped tabs from the same website in this space. Pinned and private tabs stay separate."
+   : @"Remove some groups before organizing more tabs. Your tabs have not changed.";
+  [alert addButtonWithTitle:@"OK"];
+  [alert beginSheetModalForWindow:self.window completionHandler:nil];
+  return;
+ }
+ for(const auto& suggestion:suggestions) {
+  const auto group=model.add_group(suggestion.title);
+  for(TabId id:suggestion.tabs) model.set_tab_group(id,group);
+ }
+ [self refresh]; [self scheduleSave];
 }
 - (void)renameTabGroup:(NSMenuItem*)sender {
  NSString* groupId=[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
@@ -16572,9 +16629,11 @@ static void InstallMenus(SlateDelegate* delegate) {
  NSMenuItem* newIncognitoTab = [fileMenu addItemWithTitle:@"New Incognito Tab" action:@selector(newIncognitoTab:) keyEquivalent:@"P"];
  newIncognitoTab.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
  newIncognitoTab.target = delegate;
- NSMenuItem* newTabInGroup = [fileMenu addItemWithTitle:@"New Tab in Group…" action:@selector(newTabGroup:) keyEquivalent:@"t"];
+ NSMenuItem* newTabInGroup = [fileMenu addItemWithTitle:@"New Tab Group…" action:@selector(newTabGroup:) keyEquivalent:@"t"];
  newTabInGroup.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
  newTabInGroup.target = delegate;
+ NSMenuItem* organizeGroups=[fileMenu addItemWithTitle:@"Group Tabs by Website" action:@selector(groupTabsByWebsite:) keyEquivalent:@""];
+ organizeGroups.target=delegate;
  NSMenuItem* newWindow = [fileMenu addItemWithTitle:@"New Window" action:@selector(newWindow:) keyEquivalent:@"n"];
  newWindow.keyEquivalentModifierMask = NSEventModifierFlagCommand;
  newWindow.target = delegate;

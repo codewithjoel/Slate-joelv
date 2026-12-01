@@ -5,6 +5,7 @@
 build/
 build*/
 build-core/
+slate-update-backups/
 third_party/
 .tools/
 __pycache__/

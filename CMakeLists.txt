@@ -2,8 +2,8 @@
 # macOS target.
 
 cmake_minimum_required(VERSION 3.21)
-project(Slate VERSION 0.5.22 LANGUAGES CXX)
-set(SLATE_BUILD_VERSION "20261124.15" CACHE STRING "Monotonic bundle build version")
+project(Slate VERSION 0.5.23 LANGUAGES CXX)
+set(SLATE_BUILD_VERSION "20261201.2" CACHE STRING "Monotonic bundle build version")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Slate note: Build reusable browser logic separately from the native shell.
@@ -62,6 +62,10 @@ target_link_libraries(floating_video_tests PRIVATE slate_core)
 add_test(NAME floating_video COMMAND floating_video_tests)
 if(APPLE)
  enable_language(OBJCXX)
+ add_executable(tab_group_suggestions_tests tests/tab_group_suggestions_tests.mm platform/macos/tab_group_suggestions.mm)
+ target_compile_options(tab_group_suggestions_tests PRIVATE -fobjc-arc -UNDEBUG)
+ target_link_libraries(tab_group_suggestions_tests PRIVATE slate_core "-framework Foundation")
+ add_test(NAME tab_group_suggestions COMMAND tab_group_suggestions_tests)
  add_executable(split_workspace_tests tests/split_workspace_tests.cc)
  target_include_directories(split_workspace_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
  target_compile_options(split_workspace_tests PRIVATE -UNDEBUG)

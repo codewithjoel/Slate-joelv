@@ -16,7 +16,7 @@ add_library(SlateSparkle SHARED IMPORTED)
 set_target_properties(SlateSparkle PROPERTIES
   IMPORTED_LOCATION "${SLATE_SPARKLE_ROOT}/Sparkle.framework/Sparkle"
   INTERFACE_COMPILE_OPTIONS "-F${SLATE_SPARKLE_ROOT}")
-set(SLATE_UPDATE_FEED_URL "https://github.com/abdializ/Slate/releases/latest/download/appcast.xml" CACHE STRING "HTTPS URL of Slate's signed update feed")
+set(SLATE_UPDATE_FEED_URL "https://github.com/codewithjoel/Slate-joelv/releases/latest/download/appcast.xml" CACHE STRING "HTTPS URL of Slate's signed update feed")
 if(NOT SLATE_UPDATE_FEED_URL MATCHES "^https://[^/]+/")
   message(FATAL_ERROR "SLATE_UPDATE_FEED_URL must use HTTPS")
 endif()

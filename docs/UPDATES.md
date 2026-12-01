@@ -14,18 +14,22 @@ launch, and system profile reporting is disabled.
 
 The app embeds only the public key in `updates/public-key.txt`. Its private
 Ed25519 signing key stays in the local macOS Keychain under account
-`dev.slate.browser`; it is never copied into the repository or release files.
+`codewithjoel.slate`; it is never copied into the repository or release files.
 Both the appcast and update archive are signed. The app requires signed feeds
 and verifies update archives before extracting them.
 
 The production feed is:
 
-`https://github.com/abdializ/Slate/releases/latest/download/appcast.xml`
+`https://github.com/codewithjoel/Slate-joelv/releases/latest/download/appcast.xml`
 
 The first signed release must be published before this feed can serve updates.
-A local build alone does not activate the hosted service. Once published, each
-subsequent GitHub release must include its signed `appcast.xml` and the matching
-`Slate-VERSION.zip`. Users do not download or unpack those archives themselves.
+A local build alone does not activate the hosted service. Create the signing key
+on the Mac that prepares releases with
+`third_party/Sparkle-2.10.1/bin/generate_keys --account codewithjoel.slate`,
+then replace `updates/public-key.txt` with the printed public key before building.
+The private key remains in that Mac's login Keychain. Once the first release is
+published, each subsequent GitHub release must include its signed `appcast.xml`
+and matching `Slate-VERSION.zip`. Users do not download or unpack those archives.
 
 Existing copies from before 0.2.0 need the updater-capable app installed once;
 future releases can be installed through Slate. Replacing an app bundle does not
@@ -54,7 +58,7 @@ For each release:
    ```
 
 4. Review the generated archive and signed appcast. Publish them as assets of the
-   matching GitHub release tag, for example `v0.2.0`, and mark that release Latest.
+   matching release tag in `codewithjoel/Slate-joelv`, and mark it Latest.
 
 The repository can also publish already signed artifacts through
 `.github/workflows/publish-prepared-release.yml`. Commit tested source to main,
