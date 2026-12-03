@@ -47,6 +47,7 @@
 #import "platform/macos/privacy_security.h"
 #import "platform/macos/tab_switcher.h"
 #import "platform/macos/app_updater.h"
+#import "platform/macos/sidebar_tab_search.h"
 #include "engine/floating_video_js.h"
 #import <SecurityInterface/SFCertificatePanel.h>
 #include <map>
@@ -869,6 +870,15 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) NSScrollView* sidebarScrollView;
 @property(strong) NSButton* sidebarSpacePill;
 @property(strong) NSLayoutConstraint* sidebarSpacePillLeading;
+@property(strong) NSView* sidebarSearchWrap;
+@property(strong) NSView* sidebarSearchBox;
+@property(strong) NSImageView* sidebarSearchIcon;
+@property(strong) NSTextField* sidebarSearchField;
+@property(strong) NSButton* sidebarSearchClear;
+@property(strong) NSLayoutConstraint* sidebarSearchHeight;
+@property(strong) NSTextField* sidebarSearchEmpty;
+@property(copy) NSString* sidebarSearchQuery;
+@property TabId sidebarSearchFocusTab;
 @property BOOL allowHideIconSidebar;
 @property(strong) NSLayoutConstraint* sidebarFootHeight;
 @property(copy) NSString* hoveredGroupId;
@@ -2722,7 +2732,7 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
 - (void)updateLayoutForHover {
  [CATransaction begin];
  [CATransaction setDisableActions:YES];
- const BOOL rail = (self.owner && [self.owner sidebarIconRail]) || NSWidth(self.bounds) <= 100;
+ const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (NSWidth(self.bounds) <= 100);
  if(rail) {
   const CGFloat markSize=RailMarkForWidth(NSWidth(self.bounds));
   self.bubble.frame = NSMakeRect(round((NSWidth(self.bounds)-markSize)/2.0),
@@ -2923,7 +2933,7 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  } else if(self.groupId) {
   self.pillLayer.frame = NSInsetRect(b, kArdiaGroupInset, 2.5);
  } else {
-  const BOOL rail = (self.owner && [self.owner sidebarIconRail]) || bW <= 100.0;
+  const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (bW <= 100.0);
   const CGFloat pad = kArdiaRowGap * 0.5; // 1.5pt top & bottom -> 34pt pill + 3pt gap
   const CGFloat xInset = (self.groupPos == 2 || self.groupPos == 3) ? kArdiaGroupInset : 0.0;
   const CGFloat botExtra = (self.groupPos == 3) ? kArdiaGroupInset : 0.0;
@@ -3222,7 +3232,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
 - (void)updateStyleAnimated:(BOOL)animated {
  const CGFloat width = NSWidth(self.bounds);
  const CGFloat height = NSHeight(self.bounds);
- const BOOL rail = (self.owner && [self.owner sidebarIconRail]) || width < 40.0;
+ const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (width < 40.0);
  const CGFloat tileRadius = rail ? 9.0 : kArdiaPinnedRadius;
 
  // Geometry always updates without animation so resize/relayout never lags.
@@ -3747,7 +3757,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  const CGFloat w = NSWidth(self.bounds);
  const CGFloat doorSize = 26.0;
  const CGFloat spacing = 2.0;
- const BOOL rail = (self.owner && [self.owner sidebarIconRail]) || w < 100;
+ const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (w < 100);
  NSArray<SlateSpace*>* spaces = self.owner.spacesManager.spaces;
  const BOOL showDotsRow = (!rail && spaces.count >= 2);
 
@@ -3859,7 +3869,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
    ? [NSString stringWithFormat:@"%@ (⌃%lu)", sp.name, (unsigned long)(i + 1)]
    : sp.name;
  }
- const BOOL rail = (self.owner && [self.owner sidebarIconRail]) || NSWidth(self.bounds) < 100;
+ const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (NSWidth(self.bounds) < 100);
  if(self.owner.sidebarFootHeight) {
   self.owner.sidebarFootHeight.constant = [self preferredHeightForRail:rail];
  }
@@ -6675,9 +6685,45 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  pinned.insert(pinned.end(),rest.begin(),rest.end());
  return pinned;
 }
+- (BOOL)isSidebarSearchActive {
+ return ![self sidebarIconRail] &&
+  [self.sidebarSearchQuery stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length > 0;
+}
 - (std::vector<SideRow>)buildSidebarRows {
  std::vector<SideRow> rows;
  const BOOL rail=[self sidebarIconRail];
+ NSString* trimmed=[self.sidebarSearchQuery stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+ const BOOL filtering=(!rail && trimmed.length > 0);
+ if(filtering) {
+  const std::string query=trimmed.UTF8String ?: "";
+  std::set<TabId> placed;
+  for(const auto& group:model.groups()) {
+   std::vector<TabId> matches;
+   for(const auto& tab:model.tabs()) {
+    if(self.detachedTabs[@(tab.id)] || placed.contains(tab.id) || tab.group_id!=group.id) continue;
+    if(slate::TabMatchesSidebarQuery(tab, group.title, query)) matches.push_back(tab.id);
+   }
+   if(!matches.empty()) {
+    rows.push_back({SideRow::Kind::Group,0,group.id});
+    for(TabId id:matches) {
+     rows.push_back({SideRow::Kind::Tab,id,{}});
+     placed.insert(id);
+    }
+   }
+  }
+  for(TabId id:[self orderedIds]) {
+   if(placed.contains(id)) continue;
+   const auto* tab=model.find(id);
+   if(!tab) continue;
+   if(slate::TabMatchesSidebarQuery(*tab, "", query)) {
+    rows.push_back({SideRow::Kind::Tab,id,{}});
+    placed.insert(id);
+   }
+  }
+  if(self.sidebarSearchEmpty) self.sidebarSearchEmpty.hidden=!rows.empty();
+  return rows;
+ }
+ if(self.sidebarSearchEmpty) self.sidebarSearchEmpty.hidden=YES;
  std::set<TabId> placed;
  for(TabId id:[self orderedIds]) {
   const auto* tab=model.find(id);
@@ -7219,6 +7265,61 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   [self.sidebarSpacePill.topAnchor constraintEqualToAnchor:self.sidebarDrag.topAnchor constant:11.0],
   [self.sidebarSpacePill.heightAnchor constraintEqualToConstant:26.0]
  ]];
+ self.sidebarSearchWrap=[[NSView alloc] initWithFrame:NSZeroRect];
+ self.sidebarSearchWrap.translatesAutoresizingMaskIntoConstraints=NO;
+ self.sidebarSearchWrap.clipsToBounds=YES;
+ [self.sidebar addSubview:self.sidebarSearchWrap];
+ self.sidebarSearchHeight=[self.sidebarSearchWrap.heightAnchor constraintEqualToConstant:0.0];
+ self.sidebarSearchBox=[[NSView alloc] initWithFrame:NSZeroRect];
+ self.sidebarSearchBox.translatesAutoresizingMaskIntoConstraints=NO;
+ self.sidebarSearchBox.wantsLayer=YES;
+ self.sidebarSearchBox.layer.cornerRadius=8.0;
+ self.sidebarSearchBox.layer.borderWidth=1.0;
+ if(@available(macOS 11.0, *)) self.sidebarSearchBox.layer.cornerCurve=kCACornerCurveContinuous;
+ [self.sidebarSearchWrap addSubview:self.sidebarSearchBox];
+ self.sidebarSearchIcon=[[NSImageView alloc] initWithFrame:NSZeroRect];
+ self.sidebarSearchIcon.translatesAutoresizingMaskIntoConstraints=NO;
+ if(@available(macOS 11.0, *)) {
+  NSImageSymbolConfiguration* scfg=[NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
+  self.sidebarSearchIcon.image=[[NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:@"Search tabs"] imageWithSymbolConfiguration:scfg];
+ }
+ [self.sidebarSearchBox addSubview:self.sidebarSearchIcon];
+ self.sidebarSearchField=[[NSTextField alloc] initWithFrame:NSZeroRect];
+ self.sidebarSearchField.translatesAutoresizingMaskIntoConstraints=NO;
+ self.sidebarSearchField.bordered=NO;
+ self.sidebarSearchField.drawsBackground=NO;
+ self.sidebarSearchField.focusRingType=NSFocusRingTypeNone;
+ self.sidebarSearchField.font=[NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+ self.sidebarSearchField.placeholderString=@"Search tabs…";
+ self.sidebarSearchField.delegate=self;
+ if([self.sidebarSearchField.cell isKindOfClass:NSTextFieldCell.class]) {
+  ((NSTextFieldCell*)self.sidebarSearchField.cell).usesSingleLineMode=YES;
+  ((NSTextFieldCell*)self.sidebarSearchField.cell).scrollable=YES;
+ }
+ [self.sidebarSearchBox addSubview:self.sidebarSearchField];
+ self.sidebarSearchClear=[[NSButton alloc] initWithFrame:NSZeroRect];
+ self.sidebarSearchClear.translatesAutoresizingMaskIntoConstraints=NO;
+ self.sidebarSearchClear.bordered=NO;
+ self.sidebarSearchClear.bezelStyle=NSBezelStyleRegularSquare;
+ self.sidebarSearchClear.imagePosition=NSImageOnly;
+ self.sidebarSearchClear.refusesFirstResponder=YES;
+ self.sidebarSearchClear.target=self;
+ self.sidebarSearchClear.action=@selector(clearSidebarSearch:);
+ self.sidebarSearchClear.toolTip=@"Clear search (Esc)";
+ self.sidebarSearchClear.hidden=YES;
+ if(@available(macOS 11.0, *)) {
+  NSImageSymbolConfiguration* ccfg=[NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
+  self.sidebarSearchClear.image=[[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"Clear search"] imageWithSymbolConfiguration:ccfg];
+ } else {
+  self.sidebarSearchClear.title=@"×";
+ }
+ [self.sidebarSearchBox addSubview:self.sidebarSearchClear];
+ self.sidebarSearchEmpty=[NSTextField labelWithString:@"No matching tabs"];
+ self.sidebarSearchEmpty.translatesAutoresizingMaskIntoConstraints=NO;
+ self.sidebarSearchEmpty.font=[NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+ self.sidebarSearchEmpty.alignment=NSTextAlignmentCenter;
+ self.sidebarSearchEmpty.hidden=YES;
+ [self.sidebar addSubview:self.sidebarSearchEmpty];
  self.pinnedGrid=[[SlatePinnedGrid alloc] initWithFrame:NSZeroRect];
  self.pinnedGrid.translatesAutoresizingMaskIntoConstraints=NO;
  self.pinnedGrid.owner=self;
@@ -7249,14 +7350,36 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   [self.sidebarDrag.trailingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
   [self.sidebarDrag.topAnchor constraintEqualToAnchor:self.sidebar.topAnchor],
   self.sidebarHeaderHeight,
+  [self.sidebarSearchWrap.leadingAnchor constraintEqualToAnchor:self.sidebar.leadingAnchor],
+  [self.sidebarSearchWrap.trailingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
+  [self.sidebarSearchWrap.topAnchor constraintEqualToAnchor:self.sidebarDrag.bottomAnchor],
+  self.sidebarSearchHeight,
+  [self.sidebarSearchBox.leadingAnchor constraintEqualToAnchor:self.sidebarSearchWrap.leadingAnchor constant:10.0],
+  [self.sidebarSearchBox.trailingAnchor constraintEqualToAnchor:self.sidebarSearchWrap.trailingAnchor constant:-10.0],
+  [self.sidebarSearchBox.topAnchor constraintEqualToAnchor:self.sidebarSearchWrap.topAnchor constant:2.0],
+  [self.sidebarSearchBox.heightAnchor constraintEqualToConstant:28.0],
+  [self.sidebarSearchIcon.leadingAnchor constraintEqualToAnchor:self.sidebarSearchBox.leadingAnchor constant:8.0],
+  [self.sidebarSearchIcon.centerYAnchor constraintEqualToAnchor:self.sidebarSearchBox.centerYAnchor],
+  [self.sidebarSearchIcon.widthAnchor constraintEqualToConstant:14.0],
+  [self.sidebarSearchIcon.heightAnchor constraintEqualToConstant:14.0],
+  [self.sidebarSearchField.leadingAnchor constraintEqualToAnchor:self.sidebarSearchIcon.trailingAnchor constant:6.0],
+  [self.sidebarSearchField.trailingAnchor constraintEqualToAnchor:self.sidebarSearchClear.leadingAnchor constant:-2.0],
+  [self.sidebarSearchField.centerYAnchor constraintEqualToAnchor:self.sidebarSearchBox.centerYAnchor],
+  [self.sidebarSearchClear.trailingAnchor constraintEqualToAnchor:self.sidebarSearchBox.trailingAnchor constant:-6.0],
+  [self.sidebarSearchClear.centerYAnchor constraintEqualToAnchor:self.sidebarSearchBox.centerYAnchor],
+  [self.sidebarSearchClear.widthAnchor constraintEqualToConstant:16.0],
+  [self.sidebarSearchClear.heightAnchor constraintEqualToConstant:16.0],
   [self.pinnedGrid.leadingAnchor constraintEqualToAnchor:self.sidebar.leadingAnchor],
   [self.pinnedGrid.trailingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
-  [self.pinnedGrid.topAnchor constraintEqualToAnchor:self.sidebarDrag.bottomAnchor],
+  [self.pinnedGrid.topAnchor constraintEqualToAnchor:self.sidebarSearchWrap.bottomAnchor],
   pinnedH,
   self.tabListLeading,
   self.tabListTrailing,
   [scroll.topAnchor constraintEqualToAnchor:self.pinnedGrid.bottomAnchor constant:2],
   [scroll.bottomAnchor constraintEqualToAnchor:self.sidebarFoot.topAnchor constant:-4],
+  [self.sidebarSearchEmpty.topAnchor constraintEqualToAnchor:scroll.topAnchor constant:18.0],
+  [self.sidebarSearchEmpty.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor constant:10.0],
+  [self.sidebarSearchEmpty.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:-10.0],
   [self.sidebarFoot.leadingAnchor constraintEqualToAnchor:self.sidebar.leadingAnchor],
   [self.sidebarFoot.trailingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
   [self.sidebarFoot.bottomAnchor constraintEqualToAnchor:self.sidebar.bottomAnchor],
@@ -7759,12 +7882,18 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   }
  }
  [self syncTabListColumnWidth];
+ [self updateSidebarSearchChrome];
+ [self updateSidebarSpacePill];
  if(width>0 && self.tabList) [self.tabList reloadData];
  if(animate) {
   [CATransaction setCompletionBlock:^{
    self.chromeAnimating = NO;
    [self.window.contentView layoutSubtreeIfNeeded];
    [self.content layoutSubtreeIfNeeded];
+   [self syncTabListColumnWidth];
+   [self updateSidebarSearchChrome];
+   [self updateSidebarSpacePill];
+   if([self sidebarLayoutWidth] > 0 && self.tabList) [self.tabList reloadData];
    if(self.homePlateGradientLayer && !self.homePlateGradientLayer.hidden) {
     self.homePlateGradientLayer.frame = self.stage.bounds;
    }
@@ -8345,6 +8474,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self updateShieldsChrome];
  if(self.sidebarFoot) [self.sidebarFoot updateDoors];
  [self updateSidebarSpacePill];
+ [self updateSidebarSearchChrome];
  if(self.pinnedGrid) [self.pinnedGrid updateLayoutForWidth:self.sidebarUserWidth];
  if([self.resizeHandle isKindOfClass:SlateResizeHandle.class]) {
   [(SlateResizeHandle*)self.resizeHandle updateHairline];
@@ -8769,6 +8899,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 // documents across Spaces.
 - (void)switchSpaceToId:(NSString*)newSpaceId {
  [self stopSplitDragTracking]; [self hideSplitDrag];
+ [self clearSidebarSearchAndFocusPage:NO];
  [self.tabSwitcher cancel];
  [self.zoomIndicator dismiss];
  [self reattachAllDetachedTabs];
@@ -8983,6 +9114,116 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  };
  self.sidebarSpacePill.attributedTitle = [[NSAttributedString alloc] initWithString:cur.name ?: @"Space" attributes:attrs];
  self.sidebarSpacePill.toolTip = [NSString stringWithFormat:@"%@ — click to switch Spaces (⌃1–⌃9)", cur.name ?: @"Space"];
+}
+- (void)updateSidebarSearchChrome {
+ if(!self.sidebarSearchWrap) return;
+ const BOOL rail=[self sidebarIconRail];
+ const BOOL show=self.verticalTabs && !rail;
+ self.sidebarSearchWrap.hidden=!show;
+ if(self.sidebarSearchHeight) self.sidebarSearchHeight.constant=show ? 34.0 : 0.0;
+ if(!show) {
+  if(self.sidebarSearchEmpty) self.sidebarSearchEmpty.hidden=YES;
+  return;
+ }
+ NSColor* ink=self.accentInk ?: NSColor.labelColor;
+ const BOOL dark=[self isDarkAppearance];
+ self.sidebarSearchBox.layer.backgroundColor=[ink colorWithAlphaComponent:dark ? 0.08 : 0.045].CGColor;
+ self.sidebarSearchBox.layer.borderColor=[ink colorWithAlphaComponent:dark ? 0.14 : 0.10].CGColor;
+ self.sidebarSearchIcon.contentTintColor=[ink colorWithAlphaComponent:0.55];
+ self.sidebarSearchField.textColor=ink;
+ self.sidebarSearchField.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search tabs…"
+  attributes:@{NSForegroundColorAttributeName:[ink colorWithAlphaComponent:0.45],
+               NSFontAttributeName:[NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular]}];
+ self.sidebarSearchClear.contentTintColor=[ink colorWithAlphaComponent:0.50];
+ self.sidebarSearchClear.hidden=(self.sidebarSearchField.stringValue.length == 0);
+ self.sidebarSearchEmpty.textColor=[ink colorWithAlphaComponent:0.50];
+}
+- (void)applySidebarSearchQuery:(NSString*)query {
+ NSString* next=query ?: @"";
+ if([self.sidebarSearchQuery ?: @"" isEqualToString:next]) return;
+ self.sidebarSearchQuery=next;
+ self.sidebarSearchFocusTab=0;
+ if(self.sidebarSearchClear) self.sidebarSearchClear.hidden=(next.length == 0);
+ self.sideRowsGen++;
+ [self.tabList reloadData];
+ if([self isSidebarSearchActive]) {
+  const auto& rows=[self sidebarRows];
+  NSInteger firstTabRow=NSNotFound;
+  for(size_t i=0;i<rows.size();++i) {
+   if(rows[i].kind==SideRow::Kind::Tab) { firstTabRow=(NSInteger)i; break; }
+  }
+  self.updatingList=YES;
+  if(firstTabRow!=NSNotFound) {
+   self.sidebarSearchFocusTab=rows[(size_t)firstTabRow].tab;
+   [self.tabList selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)firstTabRow] byExtendingSelection:NO];
+   [self.tabList scrollRowToVisible:firstTabRow];
+  } else {
+   [self.tabList deselectAll:nil];
+  }
+  self.updatingList=NO;
+ } else {
+  [self refresh];
+ }
+}
+- (void)clearSidebarSearchAndFocusPage:(BOOL)focusPage {
+ self.sidebarSearchFocusTab=0;
+ if(self.sidebarSearchField && self.sidebarSearchField.stringValue.length) {
+  self.sidebarSearchField.stringValue=@"";
+ }
+ [self applySidebarSearchQuery:@""];
+ if(focusPage && self.window) {
+  [self.window makeFirstResponder:self.content];
+ }
+}
+- (IBAction)clearSidebarSearch:(id)sender {
+ [self clearSidebarSearchAndFocusPage:NO];
+ if(self.window && self.sidebarSearchField && !self.sidebarSearchWrap.hidden) {
+  [self.window makeFirstResponder:self.sidebarSearchField];
+ }
+}
+- (IBAction)focusSidebarSearch:(id)sender {
+ if(!self.verticalTabs) [self toggleVerticalTabs:nil];
+ if(self.tabsCollapsed) [self toggleTabsReveal:nil];
+ if([self sidebarIconRail]) {
+  self.sidebarUserWidth=MAX(self.sidebarUserWidth, kSidebarOpenWidth);
+  [self refresh];
+ }
+ if(self.sidebarSearchField && !self.sidebarSearchWrap.hidden) {
+  [self.window makeFirstResponder:self.sidebarSearchField];
+  [self.sidebarSearchField selectText:nil];
+ }
+}
+- (void)stepSidebarSearchSelection:(NSInteger)delta {
+ const auto& rows=[self sidebarRows];
+ std::vector<NSInteger> tabRows;
+ NSInteger currentPos=-1;
+ for(size_t i=0;i<rows.size();++i) {
+  if(rows[i].kind!=SideRow::Kind::Tab) continue;
+  if(rows[i].tab==self.sidebarSearchFocusTab) currentPos=(NSInteger)tabRows.size();
+  tabRows.push_back((NSInteger)i);
+ }
+ if(tabRows.empty()) return;
+ NSInteger nextPos=(currentPos < 0) ? (delta > 0 ? 0 : (NSInteger)tabRows.size()-1)
+  : ((currentPos + delta + (NSInteger)tabRows.size()) % (NSInteger)tabRows.size());
+ const NSInteger targetRow=tabRows[(size_t)nextPos];
+ self.sidebarSearchFocusTab=rows[(size_t)targetRow].tab;
+ self.updatingList=YES;
+ [self.tabList selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)targetRow] byExtendingSelection:NO];
+ [self.tabList scrollRowToVisible:targetRow];
+ self.updatingList=NO;
+}
+- (void)commitSidebarSearchSelection {
+ TabId target=self.sidebarSearchFocusTab;
+ if(!target || !model.find(target)) {
+  const auto& rows=[self sidebarRows];
+  for(const auto& r:rows) {
+   if(r.kind==SideRow::Kind::Tab) { target=r.tab; break; }
+  }
+ }
+ if(target && model.find(target)) {
+  if(target!=model.selected()) [self activateTab:target];
+  [self clearSidebarSearchAndFocusPage:YES];
+ }
 }
 
 - (void)switchSpaceAtIndex:(NSInteger)index {
@@ -9865,11 +10106,12 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  NSTableColumn* column=self.tabList.tableColumns.firstObject;
  if(!column) return;
  CGFloat targetW = 0;
+ const CGFloat sideW = [self sidebarLayoutWidth];
+ const CGFloat fallbackW = rail ? sideW : MAX(24, sideW - 12);
  if(scroll && NSWidth(scroll.contentView.bounds) > 10) {
-  targetW = NSWidth(scroll.contentView.bounds);
+  targetW = rail ? NSWidth(scroll.contentView.bounds) : MAX(NSWidth(scroll.contentView.bounds), fallbackW);
  } else {
-  const CGFloat sideW = [self sidebarLayoutWidth];
-  targetW = rail ? sideW : MAX(24, sideW - 12);
+  targetW = fallbackW;
  }
  if(targetW < 8) targetW = rail ? kRailBubble : 24;
  self.tabList.autoresizingMask=NSViewWidthSizable;
@@ -10371,6 +10613,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  return (NSInteger)[self sidebarRows].size();
 }
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)tableView pasteboardWriterForRow:(NSInteger)row {
+ if([self isSidebarSearchActive]) return nil;
  const auto rows = [self sidebarRows];
  if (row < 0 || static_cast<size_t>(row) >= rows.size()) return nil;
  if (rows[row].kind != SideRow::Kind::Tab) return nil;
@@ -10755,8 +10998,11 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  if(self.updatingList || self.quitting || self.splitDragCandidateTab) return;
  const auto rows=[self sidebarRows];
  const NSInteger row=self.tabList.selectedRow;
- if(row>=0 && static_cast<size_t>(row)<rows.size() && rows[row].kind==SideRow::Kind::Tab && rows[row].tab!=model.selected())
-  [self activateTab:rows[row].tab];
+ if(row>=0 && static_cast<size_t>(row)<rows.size() && rows[row].kind==SideRow::Kind::Tab) {
+  const TabId chosen=rows[row].tab;
+  if(chosen!=model.selected()) [self activateTab:chosen];
+  if([self isSidebarSearchActive]) [self clearSidebarSearchAndFocusPage:NO];
+ }
 }
 - (void)menuNeedsUpdate:(NSMenu*)menu {
  if(menu==self.extensionsMenu) {
@@ -13604,6 +13850,7 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 - (void)requestClose {
  if(self.quitting) return;
  [self stopSplitDragTracking]; [self hideSplitDrag];
+ [self clearSidebarSearchAndFocusPage:NO];
  [self.tabSwitcher cancel];
  [self reattachAllDetachedTabs];
  if(self.mouseMovedMonitor) {
@@ -15146,6 +15393,10 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  [self submitOmniboxCard:overlay.card];
 }
 - (void)controlTextDidChange:(NSNotification*)notification {
+ if(notification.object==self.sidebarSearchField) {
+  [self applySidebarSearchQuery:self.sidebarSearchField.stringValue ?: @""];
+  return;
+ }
  if(notification.object!=self.address) return;
  [SlateSiteCardPanel hide]; self.activeSearchCard=nil;
  self.addressDirty=YES; self.addressTyped=self.address.stringValue; self.addressEnding=nil;
@@ -15169,7 +15420,7 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
    NSForegroundColorAttributeName:ink
   };
  }
- if(notification.object==[self homeSearchField]) return;
+ if(notification.object==[self homeSearchField] || notification.object==self.sidebarSearchField) return;
  if(notification.object!=self.address) return;
  const auto* activeTab=model.find(model.selected());
  NSString* fullURL=(activeTab && activeTab->url!="about:blank" && activeTab->url!="about:blank#popup")
@@ -15198,6 +15449,13 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 }
 - (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)commandSelector {
  NSTextField* homeField=[self homeSearchField];
+ if(control==self.sidebarSearchField) {
+  if(commandSelector==@selector(moveDown:)) { [self stepSidebarSearchSelection:1]; return YES; }
+  if(commandSelector==@selector(moveUp:)) { [self stepSidebarSearchSelection:-1]; return YES; }
+  if(commandSelector==@selector(insertNewline:)) { [self commitSidebarSearchSelection]; return YES; }
+  if(commandSelector==@selector(cancelOperation:)) { [self clearSidebarSearchAndFocusPage:YES]; return YES; }
+  return NO;
+ }
  if(control==homeField) {
   if(commandSelector==@selector(moveDown:)) { [self moveSuggestion:1]; return YES; }
   if(commandSelector==@selector(moveUp:)) { [self moveSuggestion:-1]; return YES; }
@@ -16729,6 +16987,8 @@ static void InstallMenus(SlateDelegate* delegate) {
  focus.target = delegate;
  NSMenuItem* summon=[nav addItemWithTitle:@"Switch to Open Tab…" action:@selector(summonTabs:) keyEquivalent:@"k"];
  summon.keyEquivalentModifierMask=NSEventModifierFlagCommand; summon.target=delegate;
+ NSMenuItem* searchSidebarTabs=[nav addItemWithTitle:@"Search Open Tabs…" action:@selector(focusSidebarSearch:) keyEquivalent:@"A"];
+ searchSidebarTabs.keyEquivalentModifierMask=NSEventModifierFlagCommand | NSEventModifierFlagShift; searchSidebarTabs.target=delegate;
  NSMenuItem* history=[nav addItemWithTitle:@"History…" action:@selector(showHistory:) keyEquivalent:@"y"];
  history.keyEquivalentModifierMask=NSEventModifierFlagCommand; history.target=delegate;
  [nav addItem:[NSMenuItem separatorItem]];

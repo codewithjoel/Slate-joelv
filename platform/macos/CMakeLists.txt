@@ -7,6 +7,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/Sparkle.cmake")
 
 add_executable(Slate MACOSX_BUNDLE
   main.mm
+  sidebar_tab_search.cc
   tab_group_suggestions.mm
   window_chrome_layout.mm
   tab_switcher.mm
