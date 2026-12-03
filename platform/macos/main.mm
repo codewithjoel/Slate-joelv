@@ -762,6 +762,9 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) NSLayoutConstraint* titlebarFromRoot;
 @property(strong) NSLayoutConstraint* titlebarFromSidebar;
 @property(strong) NSLayoutConstraint* titlebarHeight;
+@property(strong) NSLayoutConstraint* titlebarTop;
+@property(strong) NSTimer* fullScreenMenuBarTimer;
+@property CGFloat fullScreenMenuBarInset;
 @property(strong) NSLayoutConstraint* sidebarBelowChrome;
 @property(strong) NSLayoutConstraint* sidebarFromTop;
 @property(strong) NSLayoutConstraint* toolbarBelowTitlebar;
@@ -7412,6 +7415,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  const BOOL startCollapsedOverlay=(self.verticalTabs && self.tabsCollapsed);
  self.plateLeading.active=!startCollapsedOverlay;
  self.plateFromRootLeading.active=startCollapsedOverlay;
+ self.titlebarTop=[self.titlebar.topAnchor constraintEqualToAnchor:root.topAnchor];
  [NSLayoutConstraint activateConstraints:@[
   self.plateFromTop,
   self.plateTrailing,
@@ -7422,7 +7426,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   [self.stage.bottomAnchor constraintEqualToAnchor:self.chromePlate.bottomAnchor],
   [self.titlebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
   [self.titlebar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-  [self.titlebar.topAnchor constraintEqualToAnchor:root.topAnchor],
+  self.titlebarTop,
   self.titlebarHeight,
   [self.toolbar.leadingAnchor constraintEqualToAnchor:self.stage.leadingAnchor],
   [self.toolbar.trailingAnchor constraintEqualToAnchor:self.stage.trailingAnchor],
@@ -8592,8 +8596,8 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  SlateConfigureToolbarWindowControls(self.window,self.trafficCluster,
   self.fullScreenTrafficButtons,NO,fullScreen);
  if(fullScreen) {
-  const CGFloat top=[self stripRevealed] ? (kTitlebarHeight-18)/2 :
-   [self sidebarRevealed] ? 14 : 5+(kToolbarHeight-18)/2;
+  const CGFloat top=self.fullScreenMenuBarInset + ([self stripRevealed] ? (kTitlebarHeight-18)/2 :
+   [self sidebarRevealed] ? 14 : 5+(kToolbarHeight-18)/2);
   if(fabs(self.trafficTop.constant-top)>0.5) self.trafficTop.constant=top;
  } else {
   if(!objc_getAssociatedObject(self.window, kSlateLightsAnimatingKey)) {
@@ -10580,8 +10584,53 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self positionSuggestPanel];
  [self updateLoadChrome];
 }
+- (CGFloat)desiredFullScreenMenuBarInset {
+ if(!self.window || (self.window.styleMask & NSWindowStyleMaskFullScreen) == 0) return 0.0;
+ if(![NSMenu menuBarVisible]) return 0.0;
+ NSScreen* scr = self.window.screen;
+ if(scr && (NSMaxY(scr.frame) - NSMaxY(self.window.frame)) >= 12.0) return 0.0;
+ const CGFloat barH = NSApp.mainMenu ? NSApp.mainMenu.menuBarHeight : 0.0;
+ return ceil(MAX(28.0, barH + 4.0));
+}
+- (void)syncFullScreenMenuBarInsetAnimated:(BOOL)animated {
+ if(!self.window || self.quitting) return;
+ const CGFloat next = [self desiredFullScreenMenuBarInset];
+ if(fabs(next - self.fullScreenMenuBarInset) < 0.5) return;
+ self.fullScreenMenuBarInset = next;
+ void (^apply)(void) = ^{
+  if(self.sidebarFromTop) self.sidebarFromTop.constant = next;
+  if(self.titlebarTop) self.titlebarTop.constant = next;
+  [self layoutTrafficLights];
+  [self.window.contentView layoutSubtreeIfNeeded];
+ };
+ if(animated && !ArdiaReduceMotion()) {
+  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+   ctx.duration = 0.16;
+   ctx.allowsImplicitAnimation = YES;
+   ctx.timingFunction = ArdiaCurveEnter();
+   apply();
+  } completionHandler:^{
+   [self notifyBrowserGeometry];
+  }];
+ } else {
+  apply();
+  [self notifyBrowserGeometry];
+ }
+}
 - (void)windowDidEnterFullScreen:(NSNotification*)notification {
  if(notification.object!=self.window) return;
+ [self.fullScreenMenuBarTimer invalidate];
+ __weak SlateDelegate* weakSelf = self;
+ self.fullScreenMenuBarTimer = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES block:^(NSTimer* t) {
+  SlateDelegate* strongSelf = weakSelf;
+  if(!strongSelf || strongSelf.quitting || (strongSelf.window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+   [t invalidate];
+   return;
+  }
+  [strongSelf syncFullScreenMenuBarInsetAnimated:YES];
+ }];
+ [[NSRunLoop mainRunLoop] addTimer:self.fullScreenMenuBarTimer forMode:NSRunLoopCommonModes];
+ [self syncFullScreenMenuBarInsetAnimated:NO];
  [self applyTabLayout:NO];
  [self layoutTrafficLights];
  [self.window.contentView layoutSubtreeIfNeeded];
@@ -10589,6 +10638,11 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 - (void)windowDidExitFullScreen:(NSNotification*)notification {
  if(notification.object!=self.window) return;
+ [self.fullScreenMenuBarTimer invalidate];
+ self.fullScreenMenuBarTimer = nil;
+ self.fullScreenMenuBarInset = 0.0;
+ if(self.sidebarFromTop) self.sidebarFromTop.constant = 0.0;
+ if(self.titlebarTop) self.titlebarTop.constant = 0.0;
  [self applyTabLayout:NO];
  [self layoutTrafficLights];
  [self.window.contentView layoutSubtreeIfNeeded];
