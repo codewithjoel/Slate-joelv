@@ -36,6 +36,9 @@ add_executable(Slate MACOSX_BUNDLE
   float_window.mm
   form_relay.mm
   omnibox_overlay.mm
+  peek_mesh.mm
+  peek_overlay.mm
+  chat_panel.mm
   pdf_overlay.mm
   find_bar.mm
   privacy_security.mm

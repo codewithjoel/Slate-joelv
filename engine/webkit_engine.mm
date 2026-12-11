@@ -11,12 +11,14 @@
 #include "engine/extension_shims_js.h"
 #include "engine/memory_optimizer_js.h"
 #include "engine/pip_state.h"
+#import "engine/history_page.h"
 #import "platform/macos/download_manager.h"
 #import "platform/macos/form_relay.h"
 #import "platform/macos/pdf_overlay.h"
 #import "platform/macos/favicon_loader.h"
 #import "SlatePasswords-Swift.h"
 #import <WebKit/WebKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <PDFKit/PDFKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -52,6 +54,239 @@ static NSString* SlateSafariApplicationName() {
   return appName;
 }
 
+// MARK: - Link Peek Click Verification & Capture Script
+
+static const NSEventModifierFlags kSlatePeekModMask =
+    NSEventModifierFlagOption | NSEventModifierFlagShift |
+    NSEventModifierFlagCommand | NSEventModifierFlagControl;
+
+static NSEventModifierFlags gSlatePeekUpKeys = 0;
+static CFTimeInterval gSlatePeekUpAt = -1.0;
+static __weak WKWebView* gSlatePeekUpView = nil;
+static NSPoint gSlatePeekUpScreenPoint = NSZeroPoint;
+static NSUInteger gSlatePeekUpSeq = 0;
+static NSUInteger gSlatePeekUsedSeq = 0;
+static BOOL gSlatePeekPressedSinceUp = NO;
+
+static NSString* SlatePeekModifierSetting(void) {
+  NSString* mode = [NSUserDefaults.standardUserDefaults stringForKey:@"SlatePeekModifier"];
+  if ([mode isEqualToString:@"shift"] || [mode isEqualToString:@"alt"] || [mode isEqualToString:@"off"]) {
+    return mode;
+  }
+  NSNumber* legacy = [NSUserDefaults.standardUserDefaults objectForKey:@"SlateShiftClickPeekEnabled"];
+  return (!legacy || legacy.boolValue) ? @"shift" : @"off";
+}
+
+static NSEventModifierFlags SlatePeekModifierFlag(void) {
+  NSString* mode = SlatePeekModifierSetting();
+  if ([mode isEqualToString:@"shift"]) return NSEventModifierFlagShift;
+  if ([mode isEqualToString:@"alt"]) return NSEventModifierFlagOption;
+  return 0;
+}
+
+static NSHashTable<WKWebView*>* SlateLiveWebViews(void) {
+  static NSHashTable<WKWebView*>* table = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    table = [NSHashTable weakObjectsHashTable];
+  });
+  return table;
+}
+
+static void SlatePushPeekConfigToWebView(WKWebView* webView) {
+  if (!webView) return;
+  NSString* mode = SlatePeekModifierSetting();
+  NSString* js = [NSString stringWithFormat:@"window.__slatePeekMod = '%@';", mode];
+  if (@available(macOS 11.0, *)) {
+    [webView evaluateJavaScript:js inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:nil];
+  } else {
+    [webView evaluateJavaScript:js completionHandler:nil];
+  }
+}
+
+static WKWebView* SlateWebViewUnderEvent(NSEvent* event) {
+  NSWindow* win = event.window;
+  if (!win) return nil;
+  NSView* content = win.contentView;
+  NSView* root = content.superview ?: content;
+  if (!root) return nil;
+  NSView* hit = [root hitTest:[root convertPoint:event.locationInWindow fromView:nil]];
+  for (NSView* v = hit; v; v = v.superview) {
+    if ([v isKindOfClass:[WKWebView class]]) return (WKWebView*)v;
+  }
+  return nil;
+}
+
+static void SlateInstallPeekClickMonitor(void) {
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp |
+                             NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown;
+    [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent*(NSEvent* event) {
+      if (event.type == NSEventTypeLeftMouseDown) {
+        gSlatePeekPressedSinceUp = YES;
+        return event;
+      }
+      if (event.type == NSEventTypeLeftMouseUp) {
+        gSlatePeekUpKeys = event.modifierFlags & kSlatePeekModMask;
+        gSlatePeekUpAt = CACurrentMediaTime();
+        gSlatePeekUpView = SlateWebViewUnderEvent(event);
+        gSlatePeekUpScreenPoint = event.window
+            ? [event.window convertPointToScreen:event.locationInWindow]
+            : [NSEvent mouseLocation];
+        gSlatePeekPressedSinceUp = NO;
+        gSlatePeekUpSeq++;
+        return event;
+      }
+      if (event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeOtherMouseDown) {
+        gSlatePeekPressedSinceUp = YES;
+        return event;
+      }
+      return event;
+    }];
+
+    [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification* note) {
+      (void)note;
+      for (WKWebView* wv in SlateLiveWebViews().allObjects) {
+        SlatePushPeekConfigToWebView(wv);
+      }
+    }];
+  });
+}
+
+static NSString* SlatePeekAndContextScriptSource(NSString* initialMod) {
+  return [NSString stringWithFormat:@R"SLATEJS((() => {
+    window.__slatePeekMod = '%@';
+    const SVG_NS = 'http://www.w3.org/2000/svg';
+    const XHTML_NS = 'http://www.w3.org/1999/xhtml';
+    const PRESS_SLOP = 6;
+    const linkUrl = (el) => {
+      if (!el || el.nodeType !== 1) return null;
+      const tag = (el.localName || '').toLowerCase();
+      if (tag !== 'a' && tag !== 'area') return null;
+      if (el.namespaceURI === SVG_NS) {
+        const raw = el.getAttribute('href') ?? el.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+        if (raw === null) return '';
+        try { return new URL(raw, el.baseURI).href; } catch (_) { return ''; }
+      }
+      if (!el.hasAttribute('href')) return '';
+      return el.href || '';
+    };
+    const linkAt = (e) => {
+      const path = e.composedPath ? e.composedPath() : [];
+      for (let i = 0; i < path.length; i++) {
+        const node = path[i];
+        if (!node || node === window || node === document || node.nodeType !== 1) continue;
+        const url = linkUrl(node);
+        if (url !== null) return { link: node, url, path };
+      }
+      return null;
+    };
+    const inEditable = (path) => {
+      for (let i = 0; i < path.length; i++) {
+        const node = path[i];
+        if (!node || node === window || node === document || node.nodeType !== 1) continue;
+        if (node.namespaceURI === XHTML_NS) return !!node.isContentEditable;
+      }
+      return false;
+    };
+    const isPeekable = (hit) =>
+      !!hit && !!hit.url && !hit.link.hasAttribute('download') && /^https?:/i.test(hit.url) && !inEditable(hit.path);
+
+    const postContext = (e) => {
+      if (!e.isTrusted) return;
+      const hit = linkAt(e);
+      const href = (hit && hit.url && /^https?:/i.test(hit.url)) ? hit.url : '';
+      try { window.webkit.messageHandlers.slateLinkContext.postMessage(href); } catch (_) {}
+    };
+    document.addEventListener('contextmenu', postContext, true);
+    document.addEventListener('mousedown', (e) => {
+      if (e.isTrusted && e.button === 2) postContext(e);
+    }, true);
+
+    const keyOf = (e) => {
+      if (e.ctrlKey) return null;
+      if (e.metaKey) return (e.altKey && !e.shiftKey) ? 'altMeta' : null;
+      if (e.altKey) return e.shiftKey ? 'altShift' : 'alt';
+      return e.shiftKey ? 'shift' : null;
+    };
+
+    let press = null;
+    let peeked = null;
+
+    window.addEventListener('mousedown', (e) => {
+      press = null;
+      peeked = null;
+      if (!e.isTrusted || e.button !== 0) return;
+      const hit = linkAt(e);
+      if (!isPeekable(hit)) return;
+      press = { link: hit.link, url: hit.url, x: e.clientX, y: e.clientY };
+    }, true);
+
+    window.addEventListener('mouseup', (e) => {
+      const pressed = press;
+      press = null;
+      if (!pressed || !e.isTrusted || e.button !== 0) return;
+      const key = keyOf(e);
+      if (!key) return;
+      const mod = window.__slatePeekMod || 'shift';
+      const isPeek = (mod !== 'off' && key === mod);
+      const isSplit = (key === 'altShift' || key === 'altMeta');
+      if (!isPeek && !isSplit) return;
+      const hit = linkAt(e);
+      if (!hit || hit.link !== pressed.link || !isPeekable(hit)) return;
+      if (Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > PRESS_SLOP) return;
+      peeked = { link: hit.link, stamp: e.timeStamp };
+      try {
+        window.webkit.messageHandlers.slatePeek.postMessage({
+          url: hit.url,
+          key,
+          x: e.clientX,
+          y: e.clientY
+        });
+      } catch (_) {}
+    }, true);
+
+    window.addEventListener('click', (e) => {
+      const shown = peeked;
+      if (!shown || !e.isTrusted) return;
+      const path = e.composedPath ? e.composedPath() : [];
+      if (Math.abs(e.timeStamp - shown.stamp) > 250 || !path.includes(shown.link)) return;
+      peeked = null;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }, true);
+  })();)SLATEJS", initialMod ?: @"shift"];
+}
+
+static BOOL SlateWebViewIsInFullscreen(WKWebView* webView) {
+  if (!webView) return NO;
+  // macOS 16+ public WKWebView.fullscreenState (0 = NotInFullscreen; 1/2/3 = Entering/In/Exiting)
+  SEL fsStateSel = NSSelectorFromString(@"fullscreenState");
+  if ([webView respondsToSelector:fsStateSel]) {
+    NSInteger st = reinterpret_cast<NSInteger (*)(id, SEL)>(objc_msgSend)(webView, fsStateSel);
+    if (st != 0) return YES;
+  }
+  for (NSString* selName in @[@"_isInFullscreen", @"isInFullscreen", @"_hasFullScreenWindow"]) {
+    SEL s = NSSelectorFromString(selName);
+    if ([webView respondsToSelector:s]) {
+      if (reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(webView, s)) return YES;
+    }
+  }
+  // WebKit's native element/video fullscreen spawns a WKFullScreenWindow on top of the browser window.
+  for (NSWindow* win in NSApp.windows) {
+    if (!win.isVisible) continue;
+    NSString* cls = NSStringFromClass(win.class);
+    if ([cls containsString:@"FullScreen"] || [cls containsString:@"Fullscreen"]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
 @interface SlateWebNavigationDelegate : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler> {
   slate::PiPState pipState_;
 }
@@ -59,6 +294,7 @@ static NSString* SlateSafariApplicationName() {
 @property (nonatomic, weak) WKWebView* webView;
 @property (nonatomic, strong) NSMutableDictionary<NSString*, NSDictionary*>* mediaFrames;
 @property (nonatomic, assign) BOOL incognito;
+@property (nonatomic, assign) BOOL inFullscreen;
 @property (nonatomic, assign) BOOL pageThemeReported;
 @property (nonatomic, strong) NSURL* imageMenuURL;
 @property (nonatomic, strong) SlateFaviconRequest* faviconRequest;
@@ -140,6 +376,10 @@ static NSString* SlateSafariApplicationName() {
   ++self.navigationGeneration;
   [self.mediaFrames removeAllObjects];
   pipState_.clear_frames();
+  if (self.inFullscreen) {
+    self.inFullscreen = NO;
+    if (self.events && self.events->fullscreen_changed) self.events->fullscreen_changed(false);
+  }
   self.pageThemeReported = NO;
   if (self.events && self.events->theme_color_changed) self.events->theme_color_changed("");
   fprintf(stderr, "SLATE_NAV_START url=%s\n", webView.URL.absoluteString.UTF8String ?: "nil");
@@ -217,18 +457,67 @@ static NSString* SlateSafariApplicationName() {
     }
     if (self.events->favicon_changed && webView.URL && ![webView.URL.absoluteString isEqualToString:@"about:blank"]) {
       NSString* js = @"(function() {"
-        "var link = document.querySelector(\"link[rel*='icon']\");"
-        "if (link && link.href) return link.href;"
-        "return window.location.origin + '/favicon.ico';"
+        "var links = Array.prototype.slice.call(document.querySelectorAll('link[rel]'));"
+        "var items = [];"
+        "for (var i = 0; i < links.length; i++) {"
+          "var el = links[i];"
+          "var rel = (el.getAttribute('rel') || '').toLowerCase();"
+          "if (rel.indexOf('icon') === -1 || rel.indexOf('mask-icon') !== -1) continue;"
+          "var href = el.href;"
+          "if (!href || !/^https?:\\/\\//i.test(href)) continue;"
+          "var type = (el.getAttribute('type') || '').toLowerCase();"
+          "var path = href.split('?')[0].split('#')[0].toLowerCase();"
+          "var isSvg = type.indexOf('svg') !== -1 || path.endsWith('.svg');"
+          "if (isSvg) continue;"
+          "var isApple = rel.indexOf('apple-touch-icon') !== -1;"
+          "var isPng = type.indexOf('png') !== -1 || path.endsWith('.png');"
+          "var isIco = type.indexOf('icon') !== -1 || path.endsWith('.ico');"
+          "var media = (el.getAttribute('media') || '').trim();"
+          "var mediaMatch = !media || (window.matchMedia && window.matchMedia(media).matches);"
+          "var sizes = (el.getAttribute('sizes') || '').toLowerCase();"
+          "var bestDim = 0;"
+          "var m = sizes.match(/(\\d+)x(\\d+)/g);"
+          "if (m) { for (var j = 0; j < m.length; j++) { var d = parseInt(m[j], 10) || 0; if (d > bestDim) bestDim = d; } }"
+          "var score = 0;"
+          "if (mediaMatch) score += 1000;"
+          "if (isPng) score += 300; else if (isIco) score += 150; else score += 200;"
+          "if (!isApple) score += 120;"
+          "if (bestDim >= 32 && bestDim <= 192) score += 80 - Math.abs(bestDim - 64) * 0.1;"
+          "else if (bestDim > 192) score += 40;"
+          "items.push({ href: href, score: score, order: i });"
+        "}"
+        "items.sort(function(a, b) { return (b.score - a.score) || (a.order - b.order); });"
+        "var out = [];"
+        "for (var k = 0; k < items.length; k++) {"
+          "if (out.indexOf(items[k].href) === -1) out.push(items[k].href);"
+        "}"
+        "if (window.location && window.location.origin && /^https?:\\/\\//i.test(window.location.origin)) {"
+          "var ico = window.location.origin + '/favicon.ico';"
+          "if (out.indexOf(ico) === -1) out.push(ico);"
+          "var apple = window.location.origin + '/apple-touch-icon.png';"
+          "if (out.indexOf(apple) === -1) out.push(apple);"
+        "}"
+        "return out.slice(0, 6);"
       "})()";
       __weak SlateWebNavigationDelegate* weakNav = self;
       const NSUInteger generation = self.navigationGeneration;
       [webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
         SlateWebNavigationDelegate* nav = weakNav;
         if (!nav || !nav.events || nav.navigationGeneration != generation || error) return;
-        if (![result isKindOfClass:NSString.class] || ![(NSString*)result length]) return;
+        NSMutableArray<NSURL*>* urls = [NSMutableArray array];
+        if ([result isKindOfClass:NSArray.class]) {
+          for (id entry in (NSArray*)result) {
+            if (![entry isKindOfClass:NSString.class] || ![(NSString*)entry length]) continue;
+            NSURL* u = [NSURL URLWithString:(NSString*)entry];
+            if (u) [urls addObject:u];
+          }
+        } else if ([result isKindOfClass:NSString.class] && [(NSString*)result length]) {
+          NSURL* u = [NSURL URLWithString:(NSString*)result];
+          if (u) [urls addObject:u];
+        }
+        if (!urls.count) return;
         [nav.faviconRequest cancel];
-        nav.faviconRequest = [[SlateFaviconLoader sharedLoader] loadURL:[NSURL URLWithString:result]
+        nav.faviconRequest = [[SlateFaviconLoader sharedLoader] loadURLs:urls
           private:nav.incognito completion:^(NSData* png) {
             SlateWebNavigationDelegate* current = weakNav;
             if (!current || !current.events || current.navigationGeneration != generation) return;
@@ -277,7 +566,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
   // Security: Disallow remote web content from navigating to local file:// resources
   if (targetUrl.isFileURL) {
     if (!webView.URL.isFileURL && !(navigationAction.targetFrame.isMainFrame && [targetUrl isEqual:self.typedFileURL])) {
-      fprintf(stderr, "SLATE_BLOCKED_LOCAL_FILE_NAV url=%s\n", urlStr.UTF8String ?: "nil");
+      fprintf(stderr, "SLATE_BLOCKED_LOCAL_FILE_NAV\n");
       decisionHandler(WKNavigationActionPolicyCancel);
       return;
     }
@@ -304,6 +593,15 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     return;
   }
 
+  // Internal slate:// pages (e.g. slate://history): allow only main-frame user/internal loads
+  if ([scheme isEqualToString:@"slate"]) {
+    BOOL allowed = navigationAction.targetFrame.isMainFrame &&
+      (navigationAction.navigationType == WKNavigationTypeOther ||
+       [webView.URL.scheme.lowercaseString isEqualToString:@"slate"]);
+    decisionHandler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+    return;
+  }
+
   // Security: Disallow arbitrary unknown external application schemes from web content
   if (![scheme isEqualToString:@"http"] &&
       ![scheme isEqualToString:@"https"] &&
@@ -314,8 +612,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
       ![scheme isEqualToString:@"safari-web-extension"] &&
       ![scheme isEqualToString:@"chrome-extension"] &&
       !targetUrl.isFileURL) {
-    fprintf(stderr, "SLATE_BLOCKED_EXTERNAL_SCHEME scheme=%s url=%s\n",
-            scheme.UTF8String ?: "nil", urlStr.UTF8String ?: "nil");
+    fprintf(stderr, "SLATE_BLOCKED_EXTERNAL_SCHEME scheme=%s\n", scheme.UTF8String ?: "nil");
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
   }
@@ -325,10 +622,44 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (slate::WebKitShields::Shared().IsEnabledForIncognito(self.incognito)) {
       NSString* reqHost = targetUrl.host.lowercaseString;
       if (slate::WebKitShields::Shared().IsAdOrTrackerHost(reqHost)) {
-        fprintf(stderr, "SLATE_BLOCKED_AD_SUBFRAME url=%s\n", urlStr.UTF8String ?: "nil");
+        fprintf(stderr, "SLATE_BLOCKED_AD_SUBFRAME host=%s\n", reqHost.UTF8String ?: "nil");
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
       }
+    }
+  }
+
+  // Link Peek & Split View fallback: handles modifier-click or cross-site clicks from pinned tabs
+  // if not already intercepted by the capture-phase page script.
+  if (navigationAction.navigationType == WKNavigationTypeLinkActivated &&
+      ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) &&
+      self.events) {
+    const NSEventModifierFlags mods = navigationAction.modifierFlags & kSlatePeekModMask;
+    const NSEventModifierFlags peekFlag = SlatePeekModifierFlag();
+    const BOOL isPeekMod = (peekFlag != 0 && mods == peekFlag);
+    const BOOL isSplitMod = (mods == (NSEventModifierFlagOption | NSEventModifierFlagShift)) ||
+                            (mods == (NSEventModifierFlagOption | NSEventModifierFlagCommand));
+    const BOOL isExternalPinned = (mods == 0) && self.events->should_peek_external_link &&
+                                  self.events->should_peek_external_link(urlStr.UTF8String ?: "",
+                                                                         webView.URL.absoluteString.UTF8String ?: "");
+    if (isSplitMod && self.events->split_link_requested) {
+      self.events->split_link_requested(urlStr.UTF8String ?: "");
+      decisionHandler(WKNavigationActionPolicyCancel);
+      return;
+    }
+    if ((isPeekMod || isExternalPinned) && self.events->peek_link_requested) {
+      const BOOL alreadyHandled = isPeekMod && (gSlatePeekUpView == webView) &&
+                                  (gSlatePeekUpSeq == gSlatePeekUsedSeq) &&
+                                  (gSlatePeekUpAt >= 0.0 && (CACurrentMediaTime() - gSlatePeekUpAt) < 0.5);
+      if (!alreadyHandled) {
+        const NSPoint screenPt = (gSlatePeekUpView == webView && gSlatePeekUpAt >= 0.0 &&
+                                  (CACurrentMediaTime() - gSlatePeekUpAt) < 1.5)
+            ? gSlatePeekUpScreenPoint
+            : [NSEvent mouseLocation];
+        self.events->peek_link_requested(urlStr.UTF8String ?: "", screenPt.x, screenPt.y);
+      }
+      decisionHandler(WKNavigationActionPolicyCancel);
+      return;
     }
   }
 
@@ -438,6 +769,33 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
           [targetPath hasPrefix:@"/r/"];
       if (isNovaPromoRedirect || (targetHost.length && shields.IsAdOrTrackerHost(targetHost))) {
         fprintf(stderr, "SLATE_SHIELD_BLOCKED_POPUP url=%s\n", urlStr.UTF8String ?: "nil");
+        return nil;
+      }
+    }
+  }
+
+  // Link Peek & Split View on target="_blank" links when modifier-clicked or cross-site from a pinned tab.
+  if (urlStr.length && self.events) {
+    NSString* scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+      const NSEventModifierFlags mods = navigationAction.modifierFlags & kSlatePeekModMask;
+      const NSEventModifierFlags peekFlag = SlatePeekModifierFlag();
+      const BOOL isPeekMod = (peekFlag != 0 && mods == peekFlag);
+      const BOOL isSplitMod = (mods == (NSEventModifierFlagOption | NSEventModifierFlagShift)) ||
+                              (mods == (NSEventModifierFlagOption | NSEventModifierFlagCommand));
+      const BOOL isExternalPinned = (mods == 0) && self.events->should_peek_external_link &&
+                                    self.events->should_peek_external_link(urlStr.UTF8String ?: "",
+                                                                           webView.URL.absoluteString.UTF8String ?: "");
+      if (isSplitMod && self.events->split_link_requested) {
+        self.events->split_link_requested(urlStr.UTF8String ?: "");
+        return nil;
+      }
+      if ((isPeekMod || isExternalPinned) && self.events->peek_link_requested) {
+        const NSPoint screenPt = (gSlatePeekUpView == webView && gSlatePeekUpAt >= 0.0 &&
+                                  (CACurrentMediaTime() - gSlatePeekUpAt) < 1.5)
+            ? gSlatePeekUpScreenPoint
+            : [NSEvent mouseLocation];
+        self.events->peek_link_requested(urlStr.UTF8String ?: "", screenPt.x, screenPt.y);
         return nil;
       }
     }
@@ -559,12 +917,25 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
   if ([message.name isEqualToString:@"slateExtShim"]) {
     if (message.webView != self.webView || ![message.body isKindOfClass:[NSDictionary class]]) return;
-    [[SlateExtensionsManager sharedManager] handleShimMessage:(NSDictionary*)message.body fromWebView:self.webView];
+    NSURL* frameURL = message.frameInfo.request.URL;
+    NSString* fScheme = frameURL.scheme.lowercaseString ?: @"";
+    if (![fScheme isEqualToString:@"webkit-extension"] &&
+        ![fScheme isEqualToString:@"safari-web-extension"] &&
+        ![fScheme isEqualToString:@"chrome-extension"]) {
+      return;
+    }
+    [[SlateExtensionsManager sharedManager] handleShimMessage:(NSDictionary*)message.body fromWebView:self.webView frameURL:frameURL];
     return;
   }
 
   if ([message.name isEqualToString:@"slateWebStore"]) {
-    if (message.webView != self.webView || ![message.body isKindOfClass:[NSDictionary class]]) return;
+    if (!message.frameInfo.isMainFrame || message.webView != self.webView || ![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSURL* storeURL = message.frameInfo.request.URL;
+    NSString* storeHost = storeURL.host.lowercaseString ?: @"";
+    if (![storeURL.scheme.lowercaseString isEqualToString:@"https"] ||
+        (![storeHost isEqualToString:@"chromewebstore.google.com"] && ![storeHost isEqualToString:@"chrome.google.com"])) {
+      return;
+    }
     NSDictionary* dict = (NSDictionary*)message.body;
     NSString* op = [dict[@"op"] isKindOfClass:[NSString class]] ? dict[@"op"] : @"";
     NSString* extId = [dict[@"id"] isKindOfClass:[NSString class]] ? dict[@"id"] : @"";
@@ -613,6 +984,89 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     }
     return;
   }
+  if ([message.name isEqualToString:@"slateHistory"]) {
+    if (!message.frameInfo.isMainFrame || message.webView != self.webView) return;
+    if (![message.frameInfo.request.URL.scheme.lowercaseString isEqualToString:@"slate"]) return;
+    if (![message.body isKindOfClass:NSDictionary.class]) return;
+    NSDictionary* dict = (NSDictionary*)message.body;
+    NSString* op = [dict[@"op"] isKindOfClass:NSString.class] ? dict[@"op"] : @"";
+    if (!op.length || !self.events || !self.events->history_page_message) return;
+    NSData* json = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    NSString* jsonStr = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"{}";
+    self.events->history_page_message(op.UTF8String, jsonStr.UTF8String ?: "{}");
+    return;
+  }
+  if ([message.name isEqualToString:@"slateLinkContext"]) {
+    if (message.webView != self.webView || ![message.body isKindOfClass:NSString.class]) return;
+    NSString* href = (NSString*)message.body;
+    if (href.length > 8192) return;
+    if ([self.webView isKindOfClass:[SlateSwipeWebView class]]) {
+      SlateSwipeWebView* swv = (SlateSwipeWebView*)self.webView;
+      swv.contextLinkURL = href.length ? href : nil;
+      swv.contextLinkTime = [NSDate timeIntervalSinceReferenceDate];
+    }
+    return;
+  }
+  if ([message.name isEqualToString:@"slatePeek"]) {
+    if (message.webView != self.webView || ![message.body isKindOfClass:NSDictionary.class]) return;
+    if (!self.events) return;
+    NSDictionary* dict = (NSDictionary*)message.body;
+    NSString* urlStr = [dict[@"url"] isKindOfClass:NSString.class] ? dict[@"url"] : @"";
+    NSString* key = [dict[@"key"] isKindOfClass:NSString.class] ? dict[@"key"] : @"";
+    if (!urlStr.length || urlStr.length > 8192) return;
+    NSURL* parsed = [NSURL URLWithString:urlStr];
+    NSString* scheme = parsed.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return;
+
+    NSEventModifierFlags expected = 0;
+    BOOL wantsSplit = NO;
+    if ([key isEqualToString:@"altShift"]) {
+      expected = NSEventModifierFlagOption | NSEventModifierFlagShift;
+      wantsSplit = YES;
+    } else if ([key isEqualToString:@"altMeta"]) {
+      expected = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+      wantsSplit = YES;
+    } else if ([key isEqualToString:@"shift"]) {
+      expected = NSEventModifierFlagShift;
+      if (SlatePeekModifierFlag() != expected) return;
+    } else if ([key isEqualToString:@"alt"]) {
+      expected = NSEventModifierFlagOption;
+      if (SlatePeekModifierFlag() != expected) return;
+    } else {
+      return;
+    }
+
+    const CFTimeInterval age = gSlatePeekUpAt >= 0.0 ? (CACurrentMediaTime() - gSlatePeekUpAt) : 99.0;
+    if (gSlatePeekPressedSinceUp || gSlatePeekUpSeq == gSlatePeekUsedSeq || age > 3.0 ||
+        gSlatePeekUpView != self.webView || gSlatePeekUpKeys != expected) {
+      return;
+    }
+    gSlatePeekUsedSeq = gSlatePeekUpSeq;
+
+    if (wantsSplit) {
+      if (self.events->split_link_requested) {
+        self.events->split_link_requested(urlStr.UTF8String);
+      }
+      return;
+    }
+    if (self.events->peek_link_requested) {
+      NSPoint screenPt = gSlatePeekUpScreenPoint;
+      if (message.frameInfo.isMainFrame && self.webView.window &&
+          [dict[@"x"] isKindOfClass:NSNumber.class] && [dict[@"y"] isKindOfClass:NSNumber.class]) {
+        const CGFloat cx = [dict[@"x"] doubleValue];
+        const CGFloat cy = [dict[@"y"] doubleValue];
+        const NSRect b = self.webView.bounds;
+        const NSPoint localPt = NSMakePoint(
+            MIN(MAX(cx, NSMinX(b)), NSMaxX(b)),
+            self.webView.isFlipped ? MIN(MAX(cy, NSMinY(b)), NSMaxY(b))
+                                   : MIN(MAX(NSHeight(b) - cy, NSMinY(b)), NSMaxY(b)));
+        const NSPoint winPt = [self.webView convertPoint:localPt toView:nil];
+        screenPt = [self.webView.window convertPointToScreen:winPt];
+      }
+      self.events->peek_link_requested(urlStr.UTF8String, screenPt.x, screenPt.y);
+    }
+    return;
+  }
   if ([message.name isEqualToString:@"slateImageDownload"]) {
     if (message.webView != self.webView || ![message.body isKindOfClass:NSString.class]) return;
     NSString* source = (NSString*)message.body;
@@ -629,6 +1083,17 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSCharacterSet* hexDigits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
     if ([[value substringFromIndex:1] rangeOfCharacterFromSet:hexDigits.invertedSet].location != NSNotFound) return;
     self.pageThemeReported = YES;
+    unsigned int rgb = 0;
+    if ([[NSScanner scannerWithString:[value substringFromIndex:1]] scanHexInt:&rgb]) {
+      NSColor* pageBg = [NSColor colorWithSRGBRed:((rgb >> 16) & 0xFF) / 255.0
+                                            green:((rgb >> 8) & 0xFF) / 255.0
+                                             blue:(rgb & 0xFF) / 255.0
+                                            alpha:1.0];
+      if (@available(macOS 12.0, *)) {
+        self.webView.underPageBackgroundColor = pageBg;
+      }
+      self.webView.layer.backgroundColor = pageBg.CGColor;
+    }
     if (self.events && self.events->theme_color_changed) self.events->theme_color_changed(value.UTF8String);
   } else if ([message.name isEqualToString:@"slateMedia"] && [message.body isKindOfClass:[NSDictionary class]]) {
     NSDictionary* dict = (NSDictionary*)message.body;
@@ -641,7 +1106,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if(pipChanged && self.events && self.events->pip_changed) self.events->pip_changed(pipState_.active());
     if ([dict[@"removed"] boolValue]) [self.mediaFrames removeObjectForKey:frameId];
     else self.mediaFrames[frameId] = dict;
-    BOOL audible = NO, video = NO, hasVideo = NO, userStarted = NO;
+    BOOL audible = NO, video = NO, hasVideo = NO, userStarted = NO, anyFullscreen = NO;
     int width = 0, height = 0;
     double bestScore = -1;
     NSString* primaryFrame = @"";
@@ -651,11 +1116,18 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
       video |= [frame[@"video"] boolValue];
       hasVideo |= [frame[@"has_video"] boolValue];
       userStarted |= [frame[@"user_started"] boolValue];
+      anyFullscreen |= [frame[@"fullscreen"] boolValue];
       if ([frame[@"candidate_score"] doubleValue] > bestScore && [frame[@"video"] boolValue]) {
         bestScore = [frame[@"candidate_score"] doubleValue];
         primaryFrame = candidateId;
         width = [frame[@"width"] intValue];
         height = [frame[@"height"] intValue];
+      }
+    }
+    if (anyFullscreen != self.inFullscreen) {
+      self.inFullscreen = anyFullscreen;
+      if (self.events && self.events->fullscreen_changed) {
+        self.events->fullscreen_changed(anyFullscreen);
       }
     }
     if (self.events && self.events->media_ui_changed) {
@@ -751,6 +1223,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
       }
     } else if ([kind isEqualToString:@"fullscreen"]) {
       BOOL on = [body[@"on"] boolValue];
+      self.inFullscreen = on;
       if (self.events && self.events->fullscreen_changed) {
         self.events->fullscreen_changed(on);
       }
@@ -998,7 +1471,12 @@ class WebKitEngine final : public BrowserEngine {
     for (NSString* selName in @[
       @"_setDOMTimersThrottlingEnabled:",
       @"_setHiddenPageDOMTimerThrottlingEnabled:",
-      @"_setHiddenPageDOMTimerThrottlingAutoIncreases:"
+      @"_setHiddenPageDOMTimerThrottlingAutoIncreases:",
+      @"_setHiddenPageCSSAnimationSuspensionEnabled:",
+      @"_setPageVisibilityBasedProcessSuppressionEnabled:",
+      @"_setLowPowerVideoAudioBufferSizeEnabled:",
+      @"_setAnimatedImageAsyncDecodingEnabled:",
+      @"_setLargeImageAsyncDecodingEnabled:"
     ]) {
       SEL s = NSSelectorFromString(selName);
       if ([config.preferences respondsToSelector:s]) {
@@ -1006,6 +1484,15 @@ class WebKitEngine final : public BrowserEngine {
       }
     }
     [SlateFrameRate applyToPreferences:config.preferences];
+
+    // Register internal slate:// URL scheme handler (e.g. slate://history)
+    if (![config urlSchemeHandlerForURLScheme:@"slate"]) {
+      static SlateInternalSchemeHandler* sInternalScheme = nil;
+      static dispatch_once_t onceInternalScheme;
+      dispatch_once(&onceInternalScheme, ^{ sInternalScheme = [[SlateInternalSchemeHandler alloc] init]; });
+      [config setURLSchemeHandler:sInternalScheme forURLScheme:@"slate"];
+    }
+    [config.userContentController addScriptMessageHandler:delegate_ name:@"slateHistory"];
 
     // Attach shields (ad blocking, stream ad defusers, and anti-fingerprinting)
     WebKitShields::Shared().ApplyToUserContentController(config.userContentController, incognito_);
@@ -1455,8 +1942,9 @@ class WebKitEngine final : public BrowserEngine {
           }
           let lastHref = location.href;
           setInterval(function() {
+            if (document.hidden) return;
             if (location.href !== lastHref) { lastHref = location.href; sync(); }
-          }, 500);
+          }, 2000);
           window.addEventListener('popstate', sync);
           if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', sync, { once: true });
           else sync();
@@ -1473,7 +1961,15 @@ class WebKitEngine final : public BrowserEngine {
       [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:@"slateTheme"];
       [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:@"slateImageDownload"];
       [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:@"slatePiP"];
+      [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:@"slateLinkContext"];
+      [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:@"slatePeek"];
       [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:[SlateFormRelay messageName]];
+      SlateInstallPeekClickMonitor();
+      WKUserScript* peekLinkScript = [[WKUserScript alloc] initWithSource:SlatePeekAndContextScriptSource(SlatePeekModifierSetting())
+                                                            injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                         forMainFrameOnly:NO
+                                                           inContentWorld:[WKContentWorld defaultClientWorld]];
+      [config.userContentController addUserScript:peekLinkScript];
       if (!incognito_) {
         [config.userContentController addScriptMessageHandler:delegate_ contentWorld:[WKContentWorld defaultClientWorld] name:@"slateAutofill"];
       }
@@ -1518,6 +2014,13 @@ class WebKitEngine final : public BrowserEngine {
     web_view_.UIDelegate = delegate_;
     delegate_.webView = web_view_;
     __weak SlateSwipeWebView* weakSwipeView = swipeWebView;
+    __weak SlateWebNavigationDelegate* weakNavDel = delegate_;
+    swipeWebView.onPeekContextLink = ^(NSString* peekUrl, NSPoint screenPt) {
+      SlateWebNavigationDelegate* del = weakNavDel;
+      if (del && del.events && del.events->peek_link_requested && peekUrl.length) {
+        del.events->peek_link_requested(peekUrl.UTF8String, screenPt.x, screenPt.y);
+      }
+    };
     swipeWebView.onWillNavigate = ^{
       SlateSwipeWebView* strongView = weakSwipeView;
       if (!strongView) return;
@@ -1592,9 +2095,140 @@ class WebKitEngine final : public BrowserEngine {
     }
 
     [parent addSubview:web_view_];
+    [SlateLiveWebViews() addObject:web_view_];
 
     if (!popup_configuration && !url.empty() && url != "about:blank") {
       navigate(url);
+    }
+  }
+
+  // Adopt an existing already-loaded SlateSwipeWebView (e.g. promoted from Link Peek) with zero reload.
+  WebKitEngine(void* native_view, WKWebView* existing_web, EngineEvents events, ShieldController* shields, bool incognito)
+      : events_(std::move(events)), web_view_(existing_web), incognito_(incognito) {
+    (void)shields;
+    SlateInstallPeekClickMonitor();
+    NSView* parent = (__bridge NSView*)native_view;
+    delegate_ = [[SlateWebNavigationDelegate alloc] init];
+    delegate_.events = &events_;
+    delegate_.incognito = incognito_;
+    delegate_.webView = web_view_;
+
+    WKUserContentController* ucc = web_view_.configuration.userContentController;
+    if (@available(macOS 11.0, *)) {
+      WKContentWorld* cw = [WKContentWorld defaultClientWorld];
+      for (NSString* name in @[@"slateWebStore", kSlateSwipeScrollMessageName, @"slateMedia", @"slateTheme", @"slateImageDownload", @"slatePiP", @"slateLinkContext", @"slatePeek", [SlateFormRelay messageName], @"slateAutofill"]) {
+        [ucc removeScriptMessageHandlerForName:name contentWorld:cw];
+      }
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slateWebStore"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:kSlateSwipeScrollMessageName];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slateMedia"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slateTheme"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slateImageDownload"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slatePiP"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slateLinkContext"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slatePeek"];
+      [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:[SlateFormRelay messageName]];
+      if (!incognito_) {
+        [ucc addScriptMessageHandler:delegate_ contentWorld:cw name:@"slateAutofill"];
+      }
+    }
+    [ucc removeScriptMessageHandlerForName:@"slateHistory"];
+    [ucc addScriptMessageHandler:delegate_ name:@"slateHistory"];
+    [ucc removeScriptMessageHandlerForName:@"omidJsSessionService"];
+    [ucc addScriptMessageHandler:delegate_ name:@"omidJsSessionService"];
+    [ucc removeScriptMessageHandlerForName:@"slateExtShim"];
+    [ucc addScriptMessageHandler:delegate_ name:@"slateExtShim"];
+
+    web_view_.navigationDelegate = delegate_;
+    web_view_.UIDelegate = delegate_;
+    if ([web_view_ isKindOfClass:[SlateSwipeWebView class]]) {
+      SlateSwipeWebView* swv = (SlateSwipeWebView*)web_view_;
+      swv.peekMode = NO;
+      [swv calmHorizontalRubberBanding];
+      __weak SlateWebNavigationDelegate* weakNavDel = delegate_;
+      __weak SlateSwipeWebView* weakSwipeView = swv;
+      swv.onPeekContextLink = ^(NSString* peekUrl, NSPoint screenPt) {
+        SlateWebNavigationDelegate* del = weakNavDel;
+        if (del && del.events && del.events->peek_link_requested && peekUrl.length) {
+          del.events->peek_link_requested(peekUrl.UTF8String, screenPt.x, screenPt.y);
+        }
+      };
+      swv.onWillNavigate = ^{
+        SlateSwipeWebView* strongView = weakSwipeView;
+        if (!strongView) return;
+        NSAppearance* cur = NSApp.effectiveAppearance;
+        const BOOL dark = [cur.name isEqualToString:NSAppearanceNameDarkAqua] ||
+          [[cur bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+        NSColor* bg = dark ? [NSColor colorWithCalibratedRed:0.11 green:0.11 blue:0.12 alpha:1.0]
+                           : [NSColor colorWithCalibratedRed:0.97 green:0.96 blue:0.95 alpha:1.0];
+        if (@available(macOS 12.0, *)) strongView.underPageBackgroundColor = bg;
+        strongView.layer.backgroundColor = bg.CGColor;
+      };
+    }
+
+    __weak SlateWebNavigationDelegate* passwordDelegate = delegate_;
+    __weak WKWebView* weakPasswordWeb = web_view_;
+    const BOOL passIncog = incognito_;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      WKWebView* strongWeb = weakPasswordWeb;
+      SlateWebNavigationDelegate* strongDel = passwordDelegate;
+      if (!strongWeb || !strongDel || !strongDel.events) return;
+      [SlatePasswordServices.shared configure:strongWeb privateTab:passIncog
+        accounts:^NSArray<NSDictionary<NSString*,NSString*>*>*(NSURL* origin) {
+          SlateWebNavigationDelegate* delegate = passwordDelegate;
+          NSMutableArray* rows = [NSMutableArray array];
+          if (delegate && !delegate.incognito && delegate.events && delegate.events->credential_accounts_query) {
+            auto accounts = delegate.events->credential_accounts_query();
+            if (!accounts) return nil;
+            for (const auto& account : *accounts) {
+              NSString* site = @(account.origin.c_str());
+              if (![site containsString:@"://"]) site = [@"https://" stringByAppendingString:site];
+              [rows addObject:@{@"id": @(account.id.c_str()), @"user": @(account.username.c_str()), @"origin": site}];
+            }
+          }
+          return rows;
+        } unlock:^BOOL {
+          SlateWebNavigationDelegate* delegate = passwordDelegate;
+          return delegate && !delegate.incognito && delegate.events && delegate.events->credential_unlock_requested && delegate.events->credential_unlock_requested();
+        } select:^NSDictionary<NSString*,NSString*>*(NSString* identifier, NSURL* origin) {
+          SlateWebNavigationDelegate* delegate = passwordDelegate;
+          if (!delegate || delegate.incognito || !delegate.events || !delegate.events->credential_selected_query) return nil;
+          auto selected = delegate.events->credential_selected_query(identifier.UTF8String, origin.absoluteString.UTF8String);
+          return selected ? @{@"user": @(selected->first.c_str()), @"password": @(selected->second.c_str())} : nil;
+        }];
+    });
+
+    [web_view_ addObserver:delegate_ forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionNew context:nil];
+    [web_view_ addObserver:delegate_ forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:nil];
+    [web_view_ addObserver:delegate_ forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:nil];
+    [web_view_ addObserver:delegate_ forKeyPath:@"canGoBack" options:NSKeyValueObservingOptionNew context:nil];
+    [web_view_ addObserver:delegate_ forKeyPath:@"canGoForward" options:NSKeyValueObservingOptionNew context:nil];
+    if (@available(macOS 12.0, *)) {
+      [web_view_ addObserver:delegate_ forKeyPath:@"themeColor" options:NSKeyValueObservingOptionNew context:nil];
+    }
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    web_view_.translatesAutoresizingMaskIntoConstraints = YES;
+    web_view_.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    web_view_.frame = parent.bounds;
+    [parent addSubview:web_view_];
+    [CATransaction commit];
+    [SlateLiveWebViews() addObject:web_view_];
+    SlatePushPeekConfigToWebView(web_view_);
+
+    // Sync initial live URL, title, and navigation state immediately.
+    if (events_.address_changed && web_view_.URL.absoluteString.length) {
+      events_.address_changed(web_view_.URL.absoluteString.UTF8String);
+    }
+    if (events_.title_changed && web_view_.title.length) {
+      events_.title_changed(web_view_.title.UTF8String);
+    }
+    if (events_.navigation_changed) {
+      events_.navigation_changed(web_view_.canGoBack, web_view_.canGoForward);
+    }
+    if (events_.loading_changed) {
+      events_.loading_changed(web_view_.isLoading, web_view_.estimatedProgress);
     }
   }
 
@@ -1622,7 +2256,8 @@ class WebKitEngine final : public BrowserEngine {
       [web_view_ loadHTMLString:@"" baseURL:nil];
       return;
     }
-    NSString* nsUrlStr = [NSString stringWithUTF8String:url.c_str()];
+    std::string effectiveUrl = (url == "about:history" || url == "ABOUT:HISTORY") ? "slate://history" : url;
+    NSString* nsUrlStr = [NSString stringWithUTF8String:effectiveUrl.c_str()];
     NSURL* nsUrl = [NSURL URLWithString:nsUrlStr];
     if (!nsUrl || !nsUrl.scheme) {
       nsUrl = [NSURL URLWithString:[@"https://" stringByAppendingString:nsUrlStr]];
@@ -1789,10 +2424,17 @@ class WebKitEngine final : public BrowserEngine {
   void host_geometry_changed() override {
     if (web_view_) {
       if (web_view_.superview) {
+        [NSAnimationContext beginGrouping];
+        NSAnimationContext.currentContext.duration = 0.0;
+        NSAnimationContext.currentContext.allowsImplicitAnimation = NO;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         NSRect parentBounds = web_view_.superview.bounds;
         if (!NSEqualRects(web_view_.frame, parentBounds)) {
           web_view_.frame = parentBounds;
         }
+        [CATransaction commit];
+        [NSAnimationContext endGrouping];
       }
       [web_view_ setNeedsLayout:YES];
     }
@@ -1815,19 +2457,72 @@ class WebKitEngine final : public BrowserEngine {
 
   void set_high_refresh_rate(bool fast) override {
     if (web_view_ && web_view_.configuration && web_view_.configuration.preferences) {
-      [SlateFrameRate setFeatureValue:!fast inPreferences:web_view_.configuration.preferences];
+      const bool allowFast = fast && !occluded_ && app_active_;
+      [SlateFrameRate setFeatureValue:!allowFast inPreferences:web_view_.configuration.preferences];
     }
   }
 
   void set_occluded(bool occluded) override {
+    if (occluded && ((delegate_ && delegate_.inFullscreen) || SlateWebViewIsInFullscreen(web_view_))) {
+      occluded = false;
+    }
     if (occluded_ == occluded) return;
     occluded_ = occluded;
+    if (!occluded_ && media_suspended_) {
+      set_media_suspended(false);
+    }
+    if (web_view_ && web_view_.configuration && web_view_.configuration.preferences) {
+      const bool allowFast = [SlateFrameRate isFast] && !occluded_ && app_active_;
+      [SlateFrameRate setFeatureValue:!allowFast inPreferences:web_view_.configuration.preferences];
+    }
     if (occluded_ && web_view_) {
       // Drop suspended back/forward page snapshots when hidden to free SPA DOM/JS heaps.
       SEL clearBfcSel = NSSelectorFromString(@"_clearBackForwardCache");
       if ([web_view_ respondsToSelector:clearBfcSel]) {
         reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(web_view_, clearBfcSel);
       }
+    }
+  }
+
+  void set_media_suspended(bool suspended) override {
+    if (!web_view_ || closed_) return;
+    // Never suspend media playback while the page/video is in native fullscreen.
+    if (suspended && ((delegate_ && delegate_.inFullscreen) || SlateWebViewIsInFullscreen(web_view_))) {
+      suspended = false;
+    }
+    if (media_suspended_ == suspended) return;
+    if (@available(macOS 12.0, *)) {
+      if (suspended &&
+          (web_view_.cameraCaptureState != WKMediaCaptureStateNone ||
+           web_view_.microphoneCaptureState != WKMediaCaptureStateNone)) {
+        return;
+      }
+      media_suspended_ = suspended;
+      [web_view_ setAllMediaPlaybackSuspended:suspended completionHandler:nil];
+    } else {
+      media_suspended_ = suspended;
+    }
+  }
+
+  void set_app_active(bool active) override {
+    if (!active && ((delegate_ && delegate_.inFullscreen) || SlateWebViewIsInFullscreen(web_view_))) {
+      return;
+    }
+    if (app_active_ == active) return;
+    app_active_ = active;
+    if (!web_view_ || closed_) return;
+    if (web_view_.configuration && web_view_.configuration.preferences) {
+      const bool allowFast = [SlateFrameRate isFast] && !occluded_ && app_active_;
+      [SlateFrameRate setFeatureValue:!allowFast inPreferences:web_view_.configuration.preferences];
+    }
+    if (@available(macOS 11.0, *)) {
+      NSString* js = active
+        ? @"(function(){try{if(typeof window.__slateSetAppFocused==='function'){window.__slateSetAppFocused(true);return;}var vs=document.getElementsByTagName('video');for(var i=0;i<vs.length;i++){var v=vs[i];if(v&&v.__slateAppPaused){v.__slateAppPaused=false;if(v.paused&&!v.ended){var p=v.play();if(p&&p.catch)p.catch(function(){});}}}}catch(e){}})();"
+        : @"(function(){try{if(document.fullscreenElement||document.webkitFullscreenElement)return;if(typeof window.__slateSetAppFocused==='function'){window.__slateSetAppFocused(false);return;}var vs=document.getElementsByTagName('video');for(var i=0;i<vs.length;i++){var v=vs[i];if(!v||v.paused||v.ended)continue;if(document.pictureInPictureElement===v||v.webkitPresentationMode==='picture-in-picture'||v.webkitPresentationMode==='fullscreen'||v.webkitDisplayingFullscreen)continue;if(v.muted||v.volume===0){v.__slateAppPaused=true;v.pause();}}}catch(e){}})();";
+      [web_view_ evaluateJavaScript:js
+                           inFrame:nil
+                    inContentWorld:[WKContentWorld defaultClientWorld]
+                 completionHandler:nil];
     }
   }
 
@@ -1888,6 +2583,8 @@ class WebKitEngine final : public BrowserEngine {
           [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateTheme" contentWorld:[WKContentWorld defaultClientWorld]];
           [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateImageDownload" contentWorld:[WKContentWorld defaultClientWorld]];
           [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slatePiP" contentWorld:[WKContentWorld defaultClientWorld]];
+          [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateLinkContext" contentWorld:[WKContentWorld defaultClientWorld]];
+          [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slatePeek" contentWorld:[WKContentWorld defaultClientWorld]];
           [web_view_.configuration.userContentController removeScriptMessageHandlerForName:[SlateFormRelay messageName] contentWorld:[WKContentWorld defaultClientWorld]];
           [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateAutofill" contentWorld:[WKContentWorld defaultClientWorld]];
         } else {
@@ -1901,6 +2598,7 @@ class WebKitEngine final : public BrowserEngine {
         }
         [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"omidJsSessionService"];
         [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateExtShim"];
+        [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateHistory"];
         if (getenv("SLATE_DEBUG_CONSOLE")) {
           [web_view_.configuration.userContentController removeScriptMessageHandlerForName:@"slateConsole"];
         }
@@ -1931,6 +2629,8 @@ class WebKitEngine final : public BrowserEngine {
   SlateWebNavigationDelegate* __strong delegate_ = nil;
   bool incognito_ = false;
   bool occluded_ = false;
+  bool app_active_ = true;
+  bool media_suspended_ = false;
   bool closed_ = false;
 };
 
@@ -1938,6 +2638,157 @@ std::unique_ptr<BrowserEngine> make_webkit_engine(void* native_view, EngineEvent
                                                 const std::string& url, ShieldController* shields,
                                                 bool incognito, void* website_data_store, void* popup_configuration) {
   return std::make_unique<WebKitEngine>(native_view, std::move(events), url, shields, incognito, website_data_store, popup_configuration);
+}
+
+void* create_peek_webview(void* website_data_store, bool incognito, ShieldController* shields, const std::string& url) {
+  (void)shields;
+  SlateInstallPeekClickMonitor();
+  WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
+  config.processPool = GetSharedProcessPool(incognito);
+  config.applicationNameForUserAgent = SlateSafariApplicationName();
+  if (@available(macOS 15.4, *)) {
+    WKWebExtensionController* extCtrl = [SlateExtensionsManager sharedManager].controller;
+    if (extCtrl) config.webExtensionController = extCtrl;
+  }
+  if (incognito) {
+    WKWebsiteDataStore* privateStore = [WKWebsiteDataStore nonPersistentDataStore];
+    [SlatePrivacySecurity applyIncognitoProxyToDataStore:privateStore];
+    config.websiteDataStore = privateStore;
+  } else if (website_data_store) {
+    config.websiteDataStore = (__bridge WKWebsiteDataStore*)website_data_store;
+  } else {
+    config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+  }
+  if (config.websiteDataStore) {
+    [KnownDataStores() addObject:config.websiteDataStore];
+  }
+  if (@available(macOS 11.3, *)) {
+    config.upgradeKnownHostsToHTTPS = [SlatePrivacySecurity httpsOnlyEnabled];
+  }
+  if (@available(macOS 10.15, *)) {
+    WKWebpagePreferences* prefs = [[WKWebpagePreferences alloc] init];
+    prefs.allowsContentJavaScript = YES;
+    prefs.preferredContentMode = WKContentModeDesktop;
+    config.defaultWebpagePreferences = prefs;
+    config.preferences.fraudulentWebsiteWarningEnabled = YES;
+  }
+  config.allowsAirPlayForMediaPlayback = YES;
+  config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+  config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeAudio;
+  if (@available(macOS 12.3, *)) {
+    config.preferences.elementFullscreenEnabled = YES;
+    config.preferences.siteSpecificQuirksModeEnabled = YES;
+  }
+  if (@available(macOS 14.0, *)) {
+    config.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicySuspend;
+  }
+  for (NSString* selName in @[
+    @"_setDOMTimersThrottlingEnabled:",
+    @"_setHiddenPageDOMTimerThrottlingEnabled:",
+    @"_setHiddenPageDOMTimerThrottlingAutoIncreases:",
+    @"_setHiddenPageCSSAnimationSuspensionEnabled:",
+    @"_setPageVisibilityBasedProcessSuppressionEnabled:",
+    @"_setLowPowerVideoAudioBufferSizeEnabled:",
+    @"_setAnimatedImageAsyncDecodingEnabled:",
+    @"_setLargeImageAsyncDecodingEnabled:",
+    @"_setAllowsPictureInPictureMediaPlayback:",
+    @"_setFullScreenEnabled:"
+  ]) {
+    SEL s = NSSelectorFromString(selName);
+    if ([config.preferences respondsToSelector:s]) {
+      reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(config.preferences, s, YES);
+    }
+  }
+  {
+    SEL setBackspaceNavSel = NSSelectorFromString(@"_setBackspaceKeyNavigationEnabled:");
+    if ([config.preferences respondsToSelector:setBackspaceNavSel]) {
+      reinterpret_cast<void (*)(id, SEL, BOOL)>(objc_msgSend)(config.preferences, setBackspaceNavSel, NO);
+    }
+  }
+  [SlateFrameRate applyToPreferences:config.preferences];
+
+  if (![config urlSchemeHandlerForURLScheme:@"slate"]) {
+    static SlateInternalSchemeHandler* sPeekInternalScheme = nil;
+    static dispatch_once_t oncePeekScheme;
+    dispatch_once(&oncePeekScheme, ^{ sPeekInternalScheme = [[SlateInternalSchemeHandler alloc] init]; });
+    [config setURLSchemeHandler:sPeekInternalScheme forURLScheme:@"slate"];
+  }
+
+  // Attach full Shields + hardening + user scripts so Peek has adblock and promotes seamlessly into a full tab.
+  WebKitShields::Shared().ApplyToUserContentController(config.userContentController, incognito);
+  NSString* hardeningJs = [SlatePrivacySecurity hardeningScriptForIncognito:incognito];
+  if (hardeningJs.length > 0) {
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:hardeningJs
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:NO]];
+  }
+  if (@available(macOS 11.0, *)) {
+    WKContentWorld* cw = [WKContentWorld defaultClientWorld];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[NSString stringWithUTF8String:slate::kMediaMonitorJs]
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                                    forMainFrameOnly:NO
+                                                                      inContentWorld:cw]];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[SlateFormRelay formScript]
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                                    forMainFrameOnly:NO
+                                                                      inContentWorld:cw]];
+    if (!incognito) {
+      [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[NSString stringWithUTF8String:slate::kAutofillJs]
+                                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                                      forMainFrameOnly:YES
+                                                                        inContentWorld:cw]];
+    }
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[NSString stringWithUTF8String:kImageDownloadJs]
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:NO
+                                                                      inContentWorld:cw]];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[NSString stringWithUTF8String:kPageThemeJs]
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                                                    forMainFrameOnly:YES
+                                                                      inContentWorld:cw]];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:SlateSwipeWatchScript()
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:NO
+                                                                      inContentWorld:cw]];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:SlatePeekAndContextScriptSource(SlatePeekModifierSetting())
+                                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                    forMainFrameOnly:NO
+                                                                      inContentWorld:cw]];
+  }
+  [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:[NSString stringWithUTF8String:slate::kExtensionShimsJs]
+                                                                     injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                                  forMainFrameOnly:YES]];
+
+  if (!url.empty()) {
+    NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:url.c_str()]];
+    if (u) slate::WebKitShields::Shared().UpdateControllerForURL(config.userContentController, u);
+  }
+  SlateSwipeWebView* wv = [[SlateSwipeWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:config];
+  wv.peekMode = YES;
+  wv.wantsLayer = YES;
+  wv.allowsMagnification = YES;
+  wv.magnification = 1.0;
+  wv.allowsBackForwardNavigationGestures = NO;
+  [wv calmHorizontalRubberBanding];
+  NSAppearance* curApp = NSApp.effectiveAppearance;
+  const BOOL isDarkApp = [curApp.name isEqualToString:NSAppearanceNameDarkAqua] ||
+    [[curApp bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+  NSColor* webBg = isDarkApp ? [NSColor colorWithCalibratedRed:0.11 green:0.11 blue:0.12 alpha:1.0]
+                             : [NSColor colorWithCalibratedRed:0.97 green:0.96 blue:0.95 alpha:1.0];
+  if (@available(macOS 12.0, *)) wv.underPageBackgroundColor = webBg;
+  wv.layer.backgroundColor = webBg.CGColor;
+  [SlateLiveWebViews() addObject:wv];
+  return (__bridge_retained void*)wv;
+}
+
+std::unique_ptr<BrowserEngine> adopt_webkit_engine(void* native_view, void* existing_web_view,
+                                                   EngineEvents events, ShieldController* shields, bool incognito) {
+  WKWebView* wv = (__bridge WKWebView*)existing_web_view;
+  return std::make_unique<WebKitEngine>(native_view, wv, std::move(events), shields, incognito);
+}
+
+void* SharedWebKitProcessPool(bool incognito) {
+  return (__bridge void*)GetSharedProcessPool(incognito);
 }
 
 void PurgeIncognitoStorage() {

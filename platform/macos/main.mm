@@ -43,6 +43,8 @@
 #import "platform/macos/float_window.h"
 #import "platform/macos/form_relay.h"
 #import "platform/macos/omnibox_overlay.h"
+#import "platform/macos/peek_overlay.h"
+#import "platform/macos/chat_panel.h"
 #import "platform/macos/find_bar.h"
 #import "platform/macos/privacy_security.h"
 #import "platform/macos/tab_switcher.h"
@@ -464,6 +466,98 @@ NSImage* AccentSwatch(NSColor* color) {
  [image setTemplate:NO];
  return image;
 }
+struct SlateGroupColorSpec {
+ const char* id;
+ const char* name;
+ uint32_t hex;
+};
+static const SlateGroupColorSpec kSlateGroupColors[] = {
+ {"grey",   "Grey",   0x8E8E93},
+ {"blue",   "Blue",   0x4C8DF6},
+ {"red",    "Red",    0xE5534B},
+ {"yellow", "Yellow", 0xE3B341},
+ {"green",  "Green",  0x3FB06C},
+ {"pink",   "Pink",   0xDB61A2},
+ {"purple", "Purple", 0x9B6CF0},
+ {"cyan",   "Cyan",   0x35B8C6},
+ {"orange", "Orange", 0xEE8434},
+};
+static NSColor* SlateGroupTintColor(const std::string& colorId) {
+ if(colorId.empty() || colorId == "none") return nil;
+ for(const auto& spec : kSlateGroupColors) {
+  if(colorId == spec.id) {
+   return [NSColor colorWithSRGBRed:((spec.hex >> 16) & 0xFF) / 255.0
+                              green:((spec.hex >> 8) & 0xFF) / 255.0
+                               blue:(spec.hex & 0xFF) / 255.0
+                              alpha:1.0];
+  }
+ }
+ return nil;
+}
+static NSImage* SlateGroupSwatchImage(const std::string& colorId, BOOL dark) {
+ NSColor* tint = SlateGroupTintColor(colorId);
+ NSImage* image = [NSImage imageWithSize:NSMakeSize(12, 12) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+  NSBezierPath* circle = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect, 1.0, 1.0)];
+  if(colorId == "none") {
+   [(dark ? [NSColor colorWithWhite:1.0 alpha:0.35] : [NSColor colorWithWhite:0.0 alpha:0.30]) setStroke];
+   circle.lineWidth = 1.0;
+   [circle stroke];
+   NSBezierPath* slash = [NSBezierPath bezierPath];
+   [slash moveToPoint:NSMakePoint(3.0, 3.0)];
+   [slash lineToPoint:NSMakePoint(9.0, 9.0)];
+   slash.lineWidth = 1.0;
+   [slash stroke];
+  } else if(tint) {
+   [tint setFill];
+   [circle fill];
+  } else {
+   [(dark ? [NSColor colorWithWhite:1.0 alpha:0.35] : [NSColor colorWithWhite:0.0 alpha:0.30]) setFill];
+   [circle fill];
+  }
+  return YES;
+ }];
+ [image setTemplate:NO];
+ return image;
+}
+static std::string SlateAutoGroupTitle(const std::vector<const slate::Tab*>& tabs) {
+ auto tidyHost = [](const std::string& url) -> std::string {
+  NSURL* parsed = [NSURL URLWithString:Text(url)];
+  NSString* host = parsed.host.lowercaseString;
+  if(!host.length) return "";
+  if([host hasPrefix:@"www."]) host = [host substringFromIndex:4];
+  NSArray<NSString*>* parts = [host componentsSeparatedByString:@"."];
+  NSString* label = host;
+  if(parts.count >= 2) {
+   NSString* second = parts[parts.count - 2];
+   NSString* tld = parts.lastObject;
+   if(parts.count >= 3 && second.length <= 3 && tld.length <= 2) {
+    label = parts[parts.count - 3];
+   } else {
+    label = second;
+   }
+  }
+  if(!label.length) return "";
+  if([label isEqualToString:@"chatgpt"]) return "ChatGPT";
+  if([label isEqualToString:@"github"]) return "GitHub";
+  if([label isEqualToString:@"youtube"]) return "YouTube";
+  if([label isEqualToString:@"linkedin"]) return "LinkedIn";
+  if([label isEqualToString:@"openai"]) return "OpenAI";
+  NSString* cap = [[label substringToIndex:1].uppercaseString stringByAppendingString:[label substringFromIndex:1]];
+  return cap.UTF8String ?: "";
+ };
+ for(const auto* t : tabs) {
+  if(!t || t->url.empty() || t->url == "about:blank") continue;
+  std::string h = tidyHost(t->url);
+  if(!h.empty()) return h;
+ }
+ for(const auto* t : tabs) {
+  if(!t || t->title.empty() || t->title == "New tab" || t->title == "New Tab") continue;
+  std::string title = t->title;
+  if(title.size() > 28) title.resize(28);
+  return title;
+ }
+ return "New Group";
+}
 UiPrefs LoadUiPrefs() {
  UiPrefs prefs;
  NSData* data=[NSData dataWithContentsOfFile:PrefsPath()];
@@ -712,10 +806,17 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(copy) NSArray<NSString*>* engineWords;
 @property(copy) NSString* engineWordsProfile;
 @property TabId engineWordsTab;
+@property(copy) NSString* omniboxCompletion;
+@property(copy) NSArray<NSString*>* pendingRemoteWords;
+@property(copy) NSString* pendingRemoteQuery;
+@property(weak) NSTextField* pendingRemoteField;
+@property(weak) SlateOmniboxCard* pendingRemoteCard;
 @property(copy) NSString* addressTyped;
+@property(copy) NSString* addressPrevField;
 @property(copy) NSString* importedHistorySpace;
 @property(copy) NSString* addressEnding;
 @property BOOL addressDeleting;
+@property BOOL addressPreventInline;
 @property(strong) NSMutableDictionary<NSString*,NSDictionary*>* omniboxDrafts;
 @property TabId omniboxDraftTab;
 @property(strong) NSView* tabCluster;
@@ -723,6 +824,7 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) NSStackView* tabPills;
 @property(strong) NSMutableArray<CAShapeLayer*>* splitTabShapeLayers;
 @property(strong) NSMutableArray<CALayer*>* splitTabSeparatorLayers;
+@property(strong) NSMutableArray<CALayer*>* groupTabRailLayers;
 @property(strong) NSButton* addButton;
 @property(strong) NSButton* sidebarAdd;
 @property(strong) NSStackView* navCluster;
@@ -738,6 +840,15 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) NSStackView* extensionsStack;
 @property(strong) NSMutableDictionary<NSString*,NSButton*>* extensionButtons;
 @property(strong) NSButton* bookmarkButton;
+@property(strong) NSButton* chatPanelButton;
+@property(strong) SlateChatPanel* chatPanel;
+@property(strong) NSLayoutConstraint* chatPanelWidthConstraint;
+@property(strong) NSLayoutConstraint* chatPanelTrailingConstraint;
+@property(strong) NSMenuItem* chatPanelMenuItem;
+@property BOOL chatPanelOpen;
+@property BOOL chatPanelAnimating;
+@property NSUInteger chatPanelAnimGen;
+@property CGFloat chatPanelWidth;
 @property(strong) NSView* homeView;
 @property(strong) SlateHomeBoard* homeBoard;
 @property(copy) NSString* homeSignature;
@@ -753,7 +864,7 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) NSSwitch* shieldsToggle;
 @property(strong) NSButton* shieldsPause;
 @property(strong) NSPanel* suggestPanel;
-@property(strong) NSStackView* suggestStack;
+@property(strong) SlateOmniboxStack* suggestStack;
 @property(strong) NSTextField* suggestQueryField;
 @property(strong) NSView* suggestCard;
 @property(strong) NSArray* suggestions;
@@ -784,6 +895,12 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) NSMutableDictionary<NSNumber*,NSImage*>* tabIcons;
 @property(strong) NSMutableDictionary<NSString*,NSImage*>* hostIcons;
 @property(strong) NSMutableSet<NSString*>* faviconFetchAttempted;
+@property(copy) NSString* renamingGroupId;
+@property(assign) BOOL groupDragStarted;
+@property(copy) NSString* lastGroupToggleId;
+@property(assign) NSTimeInterval lastGroupToggleTime;
+@property(copy) NSString* dropHighlightGroupId;
+@property(assign) TabId dropHighlightTabId;
 @property(strong) SlateOmnibox* omnibox;
 @property(strong) NSLayoutConstraint* sidebarWidth;
 @property(strong) NSLayoutConstraint* sidebarLeading;
@@ -888,7 +1005,15 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(copy) NSString* pendingFoldGroupId;
 @property BOOL suppressNextListMotion;
 @property NSTimeInterval lastSpaceSwipeAt;
+@property NSInteger spaceSwipeState;
 @property CGFloat spaceSwipeAccumX;
+@property CGFloat spaceSwipeAccumY;
+@property CGFloat spaceSwipeOffset;
+@property CGFloat spaceSwipeCommitOffset;
+@property CGFloat spaceSwipeVelocity;
+@property NSTimeInterval spaceSwipeLastTime;
+@property BOOL spaceSwipeOwnMomentum;
+@property NSTimeInterval spaceSwipeEndedAt;
 @property(copy) NSString* accentId;
 @property(copy) NSString* accentHex;
 @property(copy) NSString* accentHex2;
@@ -914,6 +1039,9 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property(strong) SlateOmniboxOverlay* omniboxOverlay;
 @property(strong) SlateFindBar* findBar;
 @property(strong) SlateTabSwitcher* tabSwitcher;
+@property(strong) SlatePeekStage* peekStage;
+@property(strong) WKWebView* pendingAdoptedWebView;
+@property TabId pendingAdoptedTab;
 @property BOOL switcherCommitting;
 - (void)startTabSwitcher:(NSEvent*)event;
 - (void)rememberSwitcherTab:(TabId)identifier;
@@ -1009,6 +1137,8 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (void)summonTabs:(id)sender;
 - (void)runAddressCommand:(NSString*)command;
 - (void)showHistory:(id)sender;
+- (void)pushHistoryToTab:(TabId)identifier;
+- (void)handleHistoryPageMessage:(NSString*)op payload:(NSString*)payloadJson forTab:(TabId)identifier;
 - (NSImage*)cachedOmniboxIcon:(NSString*)url;
 - (void)rememberOmniboxDraft;
 - (void)restoreOmniboxDraft:(TabId)identifier;
@@ -1067,14 +1197,36 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (NSMenu*)groupPickMenuForTab:(TabId)identifier;
 - (void)autoNameTabGroup:(NSMenuItem*)sender;
 - (void)groupTabsByWebsite:(id)sender;
+- (void)beginInlineRenameForGroup:(NSString*)groupId;
+- (void)commitInlineRenameForGroup:(NSString*)groupId title:(NSString*)title;
+- (void)cancelInlineRenameForGroup:(NSString*)groupId;
+- (void)newTabInGroup:(NSString*)groupId;
+- (void)closeGroupWithId:(NSString*)groupId;
+- (void)ungroupWithId:(NSString*)groupId;
+- (void)duplicateGroupWithId:(NSString*)groupId;
+- (void)copyGroupLinks:(NSString*)groupId;
+- (void)setGroupColor:(NSString*)colorId forGroup:(NSString*)groupId;
+- (std::string)groupColorIdForGroup:(NSString*)groupId;
+- (NSUInteger)tabCountInGroup:(NSString*)groupId;
+- (void)clearDropHighlights;
 - (void)switchSpaceToId:(NSString*)newSpaceId;
 - (void)switchNextSpace;
 - (void)switchPreviousSpace;
 - (void)showSpaceMenuForSpaceId:(NSString*)spaceId fromView:(NSView*)view;
+- (void)refreshSpacesUI;
+- (void)deleteSpaceWithId:(NSString*)spaceId;
+- (void)moveTab:(TabId)tabId toSpaceId:(NSString*)targetSpaceId;
+- (void)moveTabToSpaceMenuItem:(NSMenuItem*)sender;
+- (NSString*)effectiveAccentId;
+- (NSString*)effectiveAccentHex;
+- (NSString*)effectiveAccentHex2;
+- (void)syncCurrentSpaceAccentFromGlobal;
 - (void)updateSidebarGroupHover:(NSString*)groupId;
 - (void)updateSidebarSpacePill;
 - (NSInteger)groupRowPositionForRow:(NSInteger)row outGroupId:(NSString* __autoreleasing *)outGroupId;
-- (void)handleSidebarHorizontalScroll:(NSEvent*)event;
+- (NSEvent*)handleSidebarScrollEvent:(NSEvent*)event;
+- (void)applySpaceSwipeVisualOffset:(CGFloat)offset;
+- (void)resetSpaceSwipeVisualsAnimated:(BOOL)animated;
 - (void)rebuildHome;
 - (void)openHomeURL:(id)sender;
 - (void)openHomeAddress:(NSString*)url;
@@ -1093,6 +1245,7 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (void)fetchSuggestions;
 - (void)hideSuggestions;
 - (void)pickSuggestion:(id)item;
+- (void)removeVisitedSuggestionURL:(NSString*)url;
 - (void)applySuggestionHighlight;
 - (void)goFromSuggestPanel:(id)sender;
 - (void)moveSuggestion:(NSInteger)delta;
@@ -1147,6 +1300,7 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (void)paintTabStripAnimated:(BOOL)animated;
 - (void)rebuildTabStrip;
 - (void)updateSplitTabShape;
+- (void)updateGroupTabShape;
 - (void)rebuildBookmarksBar;
 - (void)rebuildBookmarksMenu;
 - (void)toggleBookmarksBar:(id)sender;
@@ -1155,6 +1309,11 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (void)removeBookmarkWithId:(NSString*)bId;
 - (void)openUrl:(NSString*)url;
 - (void)openUrl:(NSString*)url incognito:(BOOL)incognito;
+- (void)openPeekForURL:(NSString*)url atScreenPoint:(NSPoint)screenPt sourceTab:(TabId)sourceTab;
+- (void)openSplitForURL:(NSString*)url sourceTab:(TabId)sourceTab;
+- (void)dismissPeekIfActive;
+- (IBAction)toggleChatPanel:(id)sender;
+- (void)ensureChatPanel;
 - (void)beginClose:(TabId)identifier reason:(slate::CloseReason)reason;
 - (void)goBack:(id)sender;
 - (void)goForward:(id)sender;
@@ -1221,6 +1380,7 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (BOOL)routeDetachedTabEvent:(NSEvent*)event;
 - (void)navigateDetachedTab:(TabId)tabId toURL:(const std::string&)url;
 - (void)dragMoveTab:(TabId)tabId toPoint:(NSPoint)localPoint;
+- (void)dragMoveGroup:(NSString*)groupId toPoint:(NSPoint)localPoint;
 - (NSPoint)splitDragPointer;
 - (void)stopSplitDragTracking;
 - (BOOL)extractSplitTab:(TabId)identifier before:(TabId)before;
@@ -1367,6 +1527,7 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 @property BOOL splitPartner;
 @property BOOL splitConnected;
 @property(copy) NSString* groupId;
+@property(copy) NSString* groupColorId;
 @property(strong) NSColor* groupColor;
 @property(strong) CAShapeLayer* tabShapeLayer;
 @property(strong) SlateTabCloseButton* closeButton;
@@ -1382,17 +1543,28 @@ static slate::MemorySample memorySample{slate::Pressure::Normal,0,false};
 - (void)animateInactiveHover;
 - (void)animateClose:(void(^)(void))completion;
 @end
-@interface SlateTabGroupPill : NSButton
+@interface SlateTabGroupPill : NSButton <NSTextFieldDelegate>
 @property(weak) SlateDelegate* owner;
 @property(copy) NSString* groupId;
 @property(copy) NSString* groupTitle;
+@property(copy) NSString* groupColorId;
 @property(strong) NSColor* groupColor;
 @property BOOL collapsed;
 @property NSInteger tabCount;
 @property BOOL hovered;
+@property BOOL renaming;
+@property BOOL renameHandled;
+@property CGFloat preferredWidth;
+@property(strong) NSImageView* iconView;
+@property(strong) NSTextField* titleLabel;
+@property(strong) NSTextField* countLabel;
+@property(strong) NSImageView* chevronView;
+@property(strong) NSView* renameBox;
+@property(strong) NSTextField* renameField;
 @property(strong) NSTrackingArea* trackingArea;
 @property(strong) NSLayoutConstraint* widthConstraint;
 - (void)updateStyle;
+- (void)focusInlineRename;
 @end
 typedef NS_ENUM(NSInteger, SlateNavMotion) { SlateNavMotionNone=0, SlateNavMotionBack=-1, SlateNavMotionForward=1, SlateNavMotionReload=2 };
 @interface SlateNavButton : NSButton
@@ -1925,25 +2097,17 @@ typedef NS_ENUM(NSInteger, SlateNavMotion) { SlateNavMotionNone=0, SlateNavMotio
  }
  if(previous) CGColorRelease(previous);
 }
-static NSColor* TabGroupColorForId(const std::string& groupId, const std::string& title) {
- static NSArray<NSColor*>* colors = nil;
- static dispatch_once_t once;
- dispatch_once(&once, ^{
-  colors = @[
-   [NSColor colorWithCalibratedRed:0.0 green:0.48 blue:1.0 alpha:1.0],   // Blue
-   [NSColor colorWithCalibratedRed:0.69 green:0.32 blue:0.87 alpha:1.0], // Purple
-   [NSColor colorWithCalibratedRed:1.0 green:0.58 blue:0.0 alpha:1.0],   // Orange
-   [NSColor colorWithCalibratedRed:0.20 green:0.78 blue:0.35 alpha:1.0], // Green
-   [NSColor colorWithCalibratedRed:1.0 green:0.18 blue:0.33 alpha:1.0],  // Pink / Rose
-   [NSColor colorWithCalibratedRed:0.25 green:0.72 blue:0.85 alpha:1.0], // Teal / Cyan
-   [NSColor colorWithCalibratedRed:0.95 green:0.70 blue:0.0 alpha:1.0],  // Gold / Yellow
-   [NSColor colorWithCalibratedRed:0.55 green:0.55 blue:0.60 alpha:1.0]  // Slate
-  ];
- });
- NSUInteger hash = 0;
- for (char c : groupId) hash = hash * 31 + (NSUInteger)(unsigned char)c;
- for (char c : title) hash = hash * 31 + (NSUInteger)(unsigned char)c;
- return colors[hash % colors.count];
+static NSColor* SlateHorizontalGroupInk(NSColor* tint, BOOL chromeIsDark) {
+ if(!tint) {
+  return chromeIsDark
+   ? [NSColor colorWithCalibratedWhite:0.94 alpha:0.90]
+   : [NSColor colorWithCalibratedWhite:0.14 alpha:0.86];
+ }
+ NSColor* srgb = [tint colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: tint;
+ if(chromeIsDark) {
+  return [srgb blendedColorWithFraction:0.30 ofColor:NSColor.whiteColor] ?: srgb;
+ }
+ return [srgb blendedColorWithFraction:0.26 ofColor:NSColor.blackColor] ?: srgb;
 }
 
 - (void)updateTabShape {
@@ -1961,7 +2125,8 @@ static NSColor* TabGroupColorForId(const std::string& groupId, const std::string
  self.layer.cornerRadius=selected ? 0 : (regularTabs ? 9.0 : 8.0);
  self.layer.masksToBounds=!selected;
 
- const BOOL hasGroup = (self.groupId.length > 0 && self.groupColor != nil);
+ const BOOL hasGroup = (self.groupId.length > 0);
+ const BOOL explicitNoColor = [self.groupColorId isEqualToString:@"none"];
  NSColor* chromeBg = delegate.window.backgroundColor
   ?: (isDark ? [NSColor colorWithCalibratedWhite:0.18 alpha:1.0] : [NSColor colorWithCalibratedWhite:0.93 alpha:1.0]);
  const BOOL chromeIsDark = ColorIsDark(chromeBg);
@@ -2015,23 +2180,29 @@ static NSColor* TabGroupColorForId(const std::string& groupId, const std::string
  }
  if(self.tabShapeLayer) self.tabShapeLayer.hidden=YES;
 
- if(hasGroup) {
-  self.layer.borderWidth = 1.0;
-  self.layer.borderColor = [self.groupColor colorWithAlphaComponent:0.40].CGColor;
- } else {
-  self.layer.borderWidth = self.splitPartner ? 1.0 : ((self.hovered && !regularTabs) ? 0.5 : 0.0);
-  self.layer.borderColor = chromeIsDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06].CGColor;
-  if(self.splitPartner && delegate) self.layer.borderColor=[ChromeAccent(delegate.accentId,delegate.accentHex,isDark) colorWithAlphaComponent:0.7].CGColor;
+ NSColor* hoverInk = chromeIsDark ? NSColor.whiteColor : NSColor.blackColor;
+ if(hasGroup && !explicitNoColor) {
+  if(self.groupColor) {
+   self.layer.borderWidth = self.hovered ? 0.75 : 0.0;
+   self.layer.borderColor = [self.groupColor colorWithAlphaComponent:0.35].CGColor;
+   self.layer.backgroundColor = [self.groupColor colorWithAlphaComponent:self.hovered ? (chromeIsDark ? 0.17 : 0.13) : (chromeIsDark ? 0.07 : 0.055)].CGColor;
+  } else {
+   self.layer.borderWidth = self.hovered ? 0.5 : 0.0;
+   self.layer.borderColor = [hoverInk colorWithAlphaComponent:0.14].CGColor;
+   self.layer.backgroundColor = [hoverInk colorWithAlphaComponent:self.hovered ? 0.10 : 0.035].CGColor;
+  }
+  return;
  }
 
+ self.layer.borderWidth = self.splitPartner ? 1.0 : ((self.hovered && !regularTabs) ? 0.5 : 0.0);
+ self.layer.borderColor = chromeIsDark ? [NSColor colorWithCalibratedWhite:1.0 alpha:0.10].CGColor : [NSColor colorWithCalibratedWhite:0.0 alpha:0.06].CGColor;
+ if(self.splitPartner && delegate) self.layer.borderColor=[ChromeAccent([delegate effectiveAccentId],[delegate effectiveAccentHex],isDark) colorWithAlphaComponent:0.7].CGColor;
+
  if(self.splitPartner && delegate) {
-  self.layer.backgroundColor=[ChromeAccent(delegate.accentId,delegate.accentHex,isDark) colorWithAlphaComponent:0.16].CGColor;
+  self.layer.backgroundColor=[ChromeAccent([delegate effectiveAccentId],[delegate effectiveAccentHex],isDark) colorWithAlphaComponent:0.16].CGColor;
  } else if(!self.hovered) {
   self.layer.backgroundColor=NSColor.clearColor.CGColor;
- } else if(hasGroup) {
-  self.layer.backgroundColor=[self.groupColor colorWithAlphaComponent:0.12].CGColor;
  } else {
-  NSColor* hoverInk=chromeIsDark ? NSColor.whiteColor : NSColor.blackColor;
   self.layer.backgroundColor=[hoverInk colorWithAlphaComponent:0.08].CGColor;
  }
 }
@@ -2144,24 +2315,87 @@ static NSColor* TabGroupColorForId(const std::string& groupId, const std::string
  if(self = [super initWithFrame:frame]) {
   self.wantsLayer = YES;
   self.bordered = NO;
-  self.bezelStyle = NSBezelStyleFlexiblePush;
+  self.bezelStyle = NSBezelStyleRegularSquare;
   self.imagePosition = NSNoImage;
-  self.alignment = NSTextAlignmentCenter;
+  self.title = @"";
   self.refusesFirstResponder = YES;
-  self.target = self;
-  self.action = @selector(groupClicked:);
   self.translatesAutoresizingMaskIntoConstraints = NO;
-  self.widthConstraint = [self.widthAnchor constraintEqualToConstant:70];
+  self.preferredWidth = 72.0;
+  self.widthConstraint = [self.widthAnchor constraintEqualToConstant:72.0];
   self.widthConstraint.priority = NSLayoutPriorityDefaultLow;
   self.widthConstraint.active = YES;
   [self.heightAnchor constraintEqualToConstant:kTabHeight].active = YES;
   [self setContentHuggingPriority:NSLayoutPriorityFittingSizeCompression forOrientation:NSLayoutConstraintOrientationHorizontal];
   [self setContentCompressionResistancePriority:NSLayoutPriorityFittingSizeCompression forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+  self.iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 12, 12)];
+  self.iconView.imageScaling = NSImageScaleProportionallyDown;
+  [self addSubview:self.iconView];
+
+  self.titleLabel = [NSTextField labelWithString:@"Group"];
+  self.titleLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+  self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.titleLabel.maximumNumberOfLines = 1;
+  self.titleLabel.usesSingleLineMode = YES;
+  self.titleLabel.cell.wraps = NO;
+  self.titleLabel.cell.scrollable = NO;
+  self.titleLabel.cell.truncatesLastVisibleLine = YES;
+  self.titleLabel.drawsBackground = NO;
+  self.titleLabel.bezeled = NO;
+  self.titleLabel.editable = NO;
+  self.titleLabel.selectable = NO;
+  [self addSubview:self.titleLabel];
+
+  self.countLabel = [NSTextField labelWithString:@""];
+  self.countLabel.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightSemibold];
+  self.countLabel.alignment = NSTextAlignmentCenter;
+  self.countLabel.drawsBackground = NO;
+  self.countLabel.bezeled = NO;
+  self.countLabel.editable = NO;
+  self.countLabel.selectable = NO;
+  self.countLabel.wantsLayer = YES;
+  self.countLabel.layer.cornerRadius = 4.5;
+  self.countLabel.hidden = YES;
+  [self addSubview:self.countLabel];
+
+  self.chevronView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 8, 8)];
+  self.chevronView.imageScaling = NSImageScaleProportionallyDown;
+  [self addSubview:self.chevronView];
+
+  self.renameBox = [[NSView alloc] initWithFrame:NSZeroRect];
+  self.renameBox.wantsLayer = YES;
+  self.renameBox.layer.cornerRadius = 6.0;
+  if(@available(macOS 11.0, *)) self.renameBox.layer.cornerCurve = kCACornerCurveContinuous;
+  self.renameBox.layer.borderWidth = 1.5;
+  self.renameBox.hidden = YES;
+  [self addSubview:self.renameBox];
+
+  self.renameField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+  self.renameField.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+  self.renameField.editable = YES;
+  self.renameField.selectable = YES;
+  self.renameField.bezeled = NO;
+  self.renameField.bordered = NO;
+  self.renameField.drawsBackground = NO;
+  self.renameField.focusRingType = NSFocusRingTypeNone;
+  self.renameField.usesSingleLineMode = YES;
+  self.renameField.lineBreakMode = NSLineBreakByClipping;
+  self.renameField.cell.scrollable = YES;
+  self.renameField.cell.wraps = NO;
+  self.renameField.placeholderString = @"Group";
+  self.renameField.delegate = self;
+  [self.renameBox addSubview:self.renameField];
  }
  return self;
 }
+- (BOOL)isFlipped { return YES; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
-- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
+- (NSView*)hitTest:(NSPoint)point {
+ if(self.hidden || self.alphaValue <= 0.01) return nil;
+ if(self.renaming && !self.renameBox.hidden) return [super hitTest:point];
+ return NSPointInRect(point, self.frame) ? self : nil;
+}
 - (void)updateTrackingAreas {
  [super updateTrackingAreas];
  if(self.trackingArea) [self removeTrackingArea:self.trackingArea];
@@ -2180,11 +2414,116 @@ static NSColor* TabGroupColorForId(const std::string& groupId, const std::string
  self.hovered = NO;
  [self updateStyle];
 }
-- (void)groupClicked:(id)sender {
- (void)sender;
- if(self.owner && self.groupId.length) {
-  [self.owner toggleGroupCollapsed:self.groupId];
+- (BOOL)chromeIsDark {
+ BOOL isDark = self.owner ? [self.owner isDarkAppearance] : YES;
+ NSColor* chromeBg = self.owner.window.backgroundColor
+  ?: (isDark ? [NSColor colorWithCalibratedWhite:0.18 alpha:1.0] : [NSColor colorWithCalibratedWhite:0.93 alpha:1.0]);
+ return ColorIsDark(chromeBg);
+}
+- (void)applyRenameEditorStyle {
+ const BOOL dark = [self chromeIsDark];
+ NSColor* textColor = dark ? NSColor.whiteColor : NSColor.blackColor;
+ NSAppearance* app = [NSAppearance appearanceNamed:(dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+ self.renameBox.appearance = app;
+ self.renameField.appearance = app;
+ self.renameField.textColor = textColor;
+ NSTextView* editor = (NSTextView*)self.renameField.currentEditor;
+ if([editor isKindOfClass:NSTextView.class]) {
+  editor.appearance = app;
+  editor.textColor = textColor;
+  editor.insertionPointColor = textColor;
+  editor.font = self.renameField.font;
+  editor.drawsBackground = NO;
+  editor.typingAttributes = @{
+   NSForegroundColorAttributeName: textColor,
+   NSFontAttributeName: self.renameField.font
+  };
+  [editor setNeedsDisplay:YES];
  }
+}
+- (void)focusInlineRename {
+ if(!self.renaming || self.renameBox.hidden || !self.window) return;
+ self.renameHandled = NO;
+ [self applyRenameEditorStyle];
+ if(self.window.firstResponder != self.renameField.currentEditor) {
+  [self.window makeFirstResponder:self.renameField];
+  [self.renameField selectText:nil];
+ }
+ [self applyRenameEditorStyle];
+ NSTextView* editor = (NSTextView*)self.renameField.currentEditor;
+ if([editor isKindOfClass:NSTextView.class]) {
+  editor.selectedRange = NSMakeRange(0, editor.string.length);
+  [editor setNeedsDisplay:YES];
+ }
+}
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)commandSelector {
+ (void)control; (void)textView;
+ if(commandSelector == @selector(insertNewline:)) {
+  self.renameHandled = YES;
+  [self.owner commitInlineRenameForGroup:self.groupId title:self.renameField.stringValue];
+  return YES;
+ }
+ if(commandSelector == @selector(cancelOperation:)) {
+  self.renameHandled = YES;
+  [self.owner cancelInlineRenameForGroup:self.groupId];
+  return YES;
+ }
+ return NO;
+}
+- (void)controlTextDidEndEditing:(NSNotification*)notification {
+ (void)notification;
+ if(self.renameHandled || !self.renaming) return;
+ self.renameHandled = YES;
+ [self.owner commitInlineRenameForGroup:self.groupId title:self.renameField.stringValue];
+}
+- (void)mouseDown:(NSEvent*)event {
+ if(self.renaming) {
+  [super mouseDown:event];
+  return;
+ }
+ SlateDelegate* owner = self.owner;
+ NSString* gid = [self.groupId copy];
+ if(!owner || !gid.length) return;
+ if(event.modifierFlags & NSEventModifierFlagOption) {
+  [owner beginInlineRenameForGroup:gid];
+  return;
+ }
+ NSWindow* dragWindow = self.window;
+ if(!dragWindow) {
+  [owner toggleGroupCollapsed:gid];
+  return;
+ }
+ const NSPoint startScreen = [dragWindow convertPointToScreen:event.locationInWindow];
+ BOOL dragging = NO;
+ while(YES) {
+  NSEvent* next = [dragWindow nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp | NSEventMaskKeyDown
+                                          untilDate:[NSDate distantFuture]
+                                             inMode:NSEventTrackingRunLoopMode
+                                            dequeue:YES];
+  if(!next) break;
+  if(next.type == NSEventTypeKeyDown) {
+   if(next.keyCode == 53) break;
+   continue;
+  }
+  if(next.type == NSEventTypeLeftMouseDragged) {
+   const NSPoint curScreen = [dragWindow convertPointToScreen:next.locationInWindow];
+   if(!dragging && hypot(curScreen.x - startScreen.x, curScreen.y - startScreen.y) > 6.0) {
+    dragging = YES;
+   }
+   if(dragging) {
+    self.alphaValue = 0.72;
+    NSPoint localInCluster = [owner.tabCluster convertPoint:next.locationInWindow fromView:nil];
+    [owner dragMoveGroup:gid toPoint:localInCluster];
+   }
+  } else if(next.type == NSEventTypeLeftMouseUp) {
+   self.alphaValue = 1.0;
+   if(!dragging) {
+    [owner toggleGroupCollapsed:gid];
+   }
+   break;
+  }
+ }
+ self.alphaValue = 1.0;
 }
 - (NSMenu*)menuForEvent:(NSEvent*)event {
  (void)event;
@@ -2193,41 +2532,136 @@ static NSColor* TabGroupColorForId(const std::string& groupId, const std::string
  }
  return nil;
 }
+- (void)layout {
+ [super layout];
+ const CGFloat w = NSWidth(self.bounds);
+ const CGFloat h = NSHeight(self.bounds);
+ if(w <= 0 || h <= 0) return;
+
+ if(self.renaming) {
+  self.iconView.hidden = YES;
+  self.titleLabel.hidden = YES;
+  self.countLabel.hidden = YES;
+  self.chevronView.hidden = YES;
+  self.renameBox.hidden = NO;
+  self.renameBox.frame = NSMakeRect(2.0, 4.0, MAX(24.0, w - 4.0), MAX(18.0, h - 8.0));
+  const CGFloat fh = 16.0;
+  self.renameField.frame = NSMakeRect(6.0, round((NSHeight(self.renameBox.bounds) - fh) * 0.5), MAX(12.0, NSWidth(self.renameBox.bounds) - 12.0), fh);
+  return;
+ }
+
+ self.renameBox.hidden = YES;
+ const CGFloat padL = 8.0;
+ const CGFloat padR = 7.0;
+ const CGFloat iconSize = 11.0;
+ const CGFloat iconGap = 5.0;
+ const CGFloat chevSize = 8.0;
+ const BOOL showCount = self.collapsed && self.tabCount > 0 && w >= 60.0;
+ const BOOL showChevron = w >= 48.0;
+
+ self.iconView.hidden = NO;
+ self.iconView.frame = NSMakeRect(padL, round((h - iconSize) * 0.5), iconSize, iconSize);
+
+ CGFloat rightX = w - padR;
+ self.chevronView.hidden = !showChevron;
+ if(showChevron) {
+  self.chevronView.frame = NSMakeRect(rightX - chevSize, round((h - chevSize) * 0.5), chevSize, chevSize);
+  rightX -= (chevSize + 4.0);
+ }
+
+ self.countLabel.hidden = !showCount;
+ if(showCount) {
+  const CGFloat cw = MAX(15.0, ceil([self.countLabel.stringValue sizeWithAttributes:@{NSFontAttributeName: self.countLabel.font}].width) + 7.0);
+  const CGFloat ch = 15.0;
+  self.countLabel.frame = NSMakeRect(rightX - cw, round((h - ch) * 0.5), cw, ch);
+  rightX -= (cw + 4.0);
+ }
+
+ const CGFloat titleX = padL + iconSize + iconGap;
+ const CGFloat titleW = MAX(0.0, rightX - titleX);
+ const CGFloat titleH = 15.0;
+ self.titleLabel.frame = NSMakeRect(titleX, round((h - titleH) * 0.5), titleW, titleH);
+ self.titleLabel.hidden = (titleW < 8.0);
+}
 - (void)updateStyle {
  if(!self.layer) return;
- const BOOL regularTabs = (self.owner && self.owner.tabStyle == 1);
+ const BOOL chromeDark = [self chromeIsDark];
+ const BOOL explicitNone = [self.groupColorId isEqualToString:@"none"];
+ NSColor* tint = self.groupColor;
+ NSColor* textInk = SlateHorizontalGroupInk(tint, chromeDark);
+ NSColor* chromeInk = chromeDark ? NSColor.whiteColor : NSColor.blackColor;
+
  self.layer.cornerCurve = kCACornerCurveContinuous;
- if(regularTabs) {
-  CACornerMask topCorners = self.isFlipped
-   ? (kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner)
-   : (kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner);
-  self.layer.cornerRadius = 9.0;
-  self.layer.maskedCorners = topCorners;
- } else {
-  self.layer.cornerRadius = 8.0;
-  self.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
- }
+ self.layer.cornerRadius = 8.0;
+ self.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
  self.layer.masksToBounds = YES;
 
- NSColor* gColor = self.groupColor ?: [NSColor systemBlueColor];
- CGFloat bgAlpha = self.hovered ? 0.26 : (self.collapsed ? 0.22 : 0.14);
- self.layer.backgroundColor = [gColor colorWithAlphaComponent:bgAlpha].CGColor;
- self.layer.borderWidth = 1.0;
- self.layer.borderColor = [gColor colorWithAlphaComponent:self.hovered ? 0.70 : 0.45].CGColor;
+ if(tint) {
+  const CGFloat bgAlpha = self.hovered
+   ? (chromeDark ? 0.28 : 0.22)
+   : (self.collapsed ? (chromeDark ? 0.22 : 0.16) : (chromeDark ? 0.16 : 0.12));
+  self.layer.backgroundColor = [tint colorWithAlphaComponent:bgAlpha].CGColor;
+  self.layer.borderWidth = 1.0;
+  self.layer.borderColor = [tint colorWithAlphaComponent:self.hovered ? 0.65 : 0.42].CGColor;
+ } else if(explicitNone) {
+  self.layer.backgroundColor = [chromeInk colorWithAlphaComponent:self.hovered ? 0.10 : 0.04].CGColor;
+  self.layer.borderWidth = self.hovered ? 0.75 : 0.5;
+  self.layer.borderColor = [chromeInk colorWithAlphaComponent:self.hovered ? 0.22 : 0.12].CGColor;
+ } else {
+  const CGFloat bgAlpha = self.hovered
+   ? (chromeDark ? 0.15 : 0.10)
+   : (self.collapsed ? (chromeDark ? 0.11 : 0.08) : (chromeDark ? 0.08 : 0.055));
+  self.layer.backgroundColor = [chromeInk colorWithAlphaComponent:bgAlpha].CGColor;
+  self.layer.borderWidth = 0.75;
+  self.layer.borderColor = [chromeInk colorWithAlphaComponent:self.hovered ? 0.28 : 0.16].CGColor;
+ }
 
  NSString* title = self.groupTitle.length ? self.groupTitle : @"Group";
- NSString* displayTitle = self.collapsed ? [NSString stringWithFormat:@"%@  %ld ›", title, (long)self.tabCount] : title;
+ self.titleLabel.stringValue = title;
+ self.titleLabel.textColor = textInk;
 
- NSDictionary* attrs = @{
-  NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold],
-  NSForegroundColorAttributeName: gColor
- };
- self.attributedTitle = [[NSAttributedString alloc] initWithString:displayTitle attributes:attrs];
- self.toolTip = [NSString stringWithFormat:@"%@ (%ld tabs) — Click to %@", title, (long)self.tabCount, self.collapsed ? @"expand" : @"collapse"];
+ NSString* folderSym = self.collapsed ? @"folder.fill" : @"folder";
+ self.iconView.image = SlateCachedSymbol(folderSym, nil, 10.5, NSFontWeightSemibold);
+ self.iconView.contentTintColor = tint ?: [textInk colorWithAlphaComponent:0.85];
 
- NSSize textSize = [displayTitle sizeWithAttributes:attrs];
- CGFloat calculatedW = MAX(44.0, ceil(textSize.width + 16.0));
- self.widthConstraint.constant = calculatedW;
+ NSString* chevSym = self.collapsed ? @"chevron.right" : @"chevron.down";
+ self.chevronView.image = SlateCachedSymbol(chevSym, nil, 8.0, NSFontWeightBold);
+ self.chevronView.contentTintColor = [textInk colorWithAlphaComponent:0.65];
+
+ if(self.collapsed && self.tabCount > 0) {
+  self.countLabel.stringValue = [NSString stringWithFormat:@"%ld", (long)self.tabCount];
+  self.countLabel.textColor = textInk;
+  self.countLabel.layer.backgroundColor = [(tint ?: chromeInk) colorWithAlphaComponent:chromeDark ? 0.22 : 0.13].CGColor;
+ } else {
+  self.countLabel.stringValue = @"";
+ }
+
+ if(self.renaming) {
+  const BOOL editorActive = self.window && self.renameField.currentEditor && self.window.firstResponder == self.renameField.currentEditor;
+  if(!editorActive) {
+   self.renameField.stringValue = self.groupTitle.length ? self.groupTitle : @"";
+  }
+  self.renameBox.layer.backgroundColor = chromeDark
+   ? [NSColor colorWithWhite:0.0 alpha:0.42].CGColor
+   : [NSColor colorWithWhite:1.0 alpha:0.94].CGColor;
+  self.renameBox.layer.borderColor = [(tint ?: (chromeDark ? [NSColor colorWithWhite:1.0 alpha:0.75] : NSColor.controlAccentColor)) colorWithAlphaComponent:0.88].CGColor;
+  [self applyRenameEditorStyle];
+  self.preferredWidth = 132.0;
+ } else {
+  NSDictionary* attrs = @{ NSFontAttributeName: self.titleLabel.font };
+  const CGFloat textW = ceil([title sizeWithAttributes:attrs].width);
+  CGFloat extra = 8.0 + 11.0 + 5.0 + 4.0 + 8.0 + 7.0; // padL + icon + gap + chevGap + chev + padR
+  if(self.collapsed && self.tabCount > 0) {
+   const CGFloat cw = MAX(15.0, ceil([self.countLabel.stringValue sizeWithAttributes:@{NSFontAttributeName: self.countLabel.font}].width) + 7.0);
+   extra += cw + 4.0;
+  }
+  self.preferredWidth = MIN(156.0, MAX(50.0, textW + extra + 2.0));
+ }
+
+ self.widthConstraint.constant = self.preferredWidth;
+ self.toolTip = [NSString stringWithFormat:@"%@ (%ld %@) — Click to %@, Option-click to rename, drag to reorder",
+  title, (long)self.tabCount, self.tabCount == 1 ? @"tab" : @"tabs", self.collapsed ? @"expand" : @"collapse"];
+ [self setNeedsLayout:YES];
 }
 @end
 namespace {
@@ -2288,11 +2722,16 @@ NSView* SplitChild(NSView* parent, NSString* identifier) {
  [self pinPageHosts];
 }
 - (void)resizeSubviewsWithOldSize:(NSSize)oldSize {
- [super resizeSubviewsWithOldSize:oldSize];
+ // Never let AppKit's incremental autoresizingMask math accumulate width deltas on page hosts
+ // during animated sidebar toggles; syncPageGeometry pins every subview directly from self.bounds.
+ if(!self.owner) {
+  [super resizeSubviewsWithOldSize:oldSize];
+  return;
+ }
  [self pinPageHosts];
 }
 - (void)pinPageHosts {
- if(!self.owner || self.owner.syncingGeometry || self.owner.chromeAnimating) return;
+ if(!self.owner || self.owner.syncingGeometry) return;
  [self.owner syncPageGeometry];
 }
 @end
@@ -2749,9 +3188,10 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  }
 
  const CGFloat width = NSWidth(self.bounds);
- const CGFloat rowH = NSHeight(self.bounds) > 0 ? NSHeight(self.bounds) : kArdiaRowPitch;
- // Ardia TAB_ROW.contentLeft = 9, SIDEBAR_GROUP.indent = 16 (+ inset 3)
- const CGFloat indent = self.inGroup ? (kArdiaGroupIndent + 9.0) : 9.0;
+ const CGFloat fullH = NSHeight(self.bounds) > 0 ? NSHeight(self.bounds) : kArdiaRowPitch;
+ const BOOL isLastInGroup = self.inGroup && (fullH > kArdiaRowPitch + 1.0);
+ const CGFloat rowH = isLastInGroup ? (fullH - 4.0) : fullH;
+ const CGFloat indent = self.inGroup ? 20.0 : 9.0;
  const CGFloat iconSide = 16.0;
 
  self.label.hidden = NO;
@@ -2764,7 +3204,7 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  const BOOL live = tab && tab->selected;
  const BOOL isPip = tab && tab->pip_active;
 
- CGFloat rightOffset = width - (self.inGroup ? (22.0 + kArdiaGroupInset) : 22.0);
+ CGFloat rightOffset = width - (self.inGroup ? 24.0 : 22.0);
  if(self.hovering) {
   self.closeButton.hidden = NO;
   self.closeButton.frame = NSMakeRect(rightOffset, round((rowH - 16.0) / 2.0), 16.0, 16.0);
@@ -2790,8 +3230,8 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  }
 
  CGFloat trailingLimit = rightOffset + (self.hovering || hasAudio || isPip ? 0.0 : 14.0);
- const CGFloat labelX = indent + iconSide + 7.0;
- self.label.frame = NSMakeRect(labelX, round((rowH - 18.0) / 2.0), MAX(0, trailingLimit - labelX), 18.0);
+ const CGFloat labelX = indent + iconSide + 8.0;
+ self.label.frame = NSMakeRect(labelX, round((rowH - 16.0) / 2.0), MAX(0, trailingLimit - labelX), 16.0);
 
  NSColor* ink = self.owner.accentInk ?: NSColor.labelColor;
  if(live) {
@@ -2808,6 +3248,7 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
 }
 @end
 
+@class SlateGroupHeader;
 @interface SlateCapsuleRow : NSTableRowView
 @property(weak) SlateDelegate* owner;
 @property TabId tabId;
@@ -2830,17 +3271,11 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
 - (instancetype)initWithFrame:(NSRect)frame {
  if(self=[super initWithFrame:frame]) {
   self.wantsLayer = YES;
+  self.clipsToBounds = YES;
+  self.layer.masksToBounds = YES;
   self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
   self.groupLayer = [CALayer layer];
   self.groupLayer.masksToBounds = YES;
-  self.groupBorderLeft = [CALayer layer];
-  self.groupBorderRight = [CALayer layer];
-  self.groupBorderTop = [CALayer layer];
-  self.groupBorderBottom = [CALayer layer];
-  [self.groupLayer addSublayer:self.groupBorderLeft];
-  [self.groupLayer addSublayer:self.groupBorderRight];
-  [self.groupLayer addSublayer:self.groupBorderTop];
-  [self.groupLayer addSublayer:self.groupBorderBottom];
   [self.layer addSublayer:self.groupLayer];
   self.pillLayer = [CALayer layer];
   [self.layer addSublayer:self.pillLayer];
@@ -2865,6 +3300,8 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
   if([sub isKindOfClass:SlateSideRowCell.class]) {
    [(SlateSideRowCell*)sub setHovering:YES];
    [(SlateSideRowCell*)sub updateLayoutForHover];
+  } else if([sub respondsToSelector:@selector(setHeaderHovering:)]) {
+   [(id)sub performSelector:@selector(setHeaderHovering:) withObject:@YES];
   }
  }
 }
@@ -2880,6 +3317,8 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
   if([sub isKindOfClass:SlateSideRowCell.class]) {
    [(SlateSideRowCell*)sub setHovering:NO];
    [(SlateSideRowCell*)sub updateLayoutForHover];
+  } else if([sub respondsToSelector:@selector(setHeaderHovering:)]) {
+   [(id)sub performSelector:@selector(setHeaderHovering:) withObject:@NO];
   }
  }
 }
@@ -2891,42 +3330,31 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  const CGFloat bH = NSHeight(b);
  const BOOL inGroupBox = (self.groupPos > 0);
  if(inGroupBox) {
-  const CGFloat topPad = (self.groupPos == 1 || self.groupPos == 4) ? 1.5 : 0.0;
-  const CGFloat botPad = (self.groupPos == 3 || self.groupPos == 4) ? 1.5 : 0.0;
-  const NSRect gRect = NSMakeRect(0, topPad, bW, MAX(0, bH - topPad - botPad));
+  const CGFloat radius = 11.0;
+  const CGFloat bleed = 14.0;
+  const CGFloat edgePad = 2.0;
+  NSRect gRect = NSZeroRect;
+  if(self.groupPos == 4) {
+   gRect = NSMakeRect(0, edgePad, bW, MAX(0, bH - edgePad * 2.0));
+   self.groupLayer.cornerRadius = radius;
+   self.groupLayer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+  } else if(self.groupPos == 1) {
+   gRect = NSMakeRect(0, edgePad, bW, MAX(0, bH - edgePad + bleed));
+   self.groupLayer.cornerRadius = radius;
+   self.groupLayer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+  } else if(self.groupPos == 3) {
+   gRect = NSMakeRect(0, -bleed, bW, MAX(0, bH - edgePad + bleed));
+   self.groupLayer.cornerRadius = radius;
+   self.groupLayer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+  } else {
+   gRect = NSMakeRect(0, -bleed, bW, bH + bleed * 2.0);
+   self.groupLayer.cornerRadius = 0;
+   self.groupLayer.maskedCorners = 0;
+  }
   self.groupLayer.hidden = NO;
   self.groupLayer.frame = gRect;
+  self.groupLayer.borderWidth = 0.75;
   if(@available(macOS 11.0, *)) self.groupLayer.cornerCurve = kCACornerCurveContinuous;
-  const CGFloat gw = NSWidth(gRect);
-  const CGFloat gh = NSHeight(gRect);
-  const CGFloat bw = kArdiaGroupBorder;
-  if(self.groupPos == 4) {
-   self.groupLayer.cornerRadius = kArdiaGroupRadius;
-   self.groupLayer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner | kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
-   self.groupLayer.borderWidth = bw;
-   self.groupBorderLeft.hidden = YES; self.groupBorderRight.hidden = YES;
-   self.groupBorderTop.hidden = YES; self.groupBorderBottom.hidden = YES;
-  } else {
-   self.groupLayer.borderWidth = 0;
-   if(self.groupPos == 1) {
-    self.groupLayer.cornerRadius = kArdiaGroupRadius;
-    self.groupLayer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
-    self.groupBorderTop.hidden = NO; self.groupBorderTop.frame = NSMakeRect(0, 0, gw, bw);
-    self.groupBorderBottom.hidden = YES;
-   } else if(self.groupPos == 3) {
-    self.groupLayer.cornerRadius = kArdiaGroupRadius;
-    self.groupLayer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
-    self.groupBorderTop.hidden = YES;
-    self.groupBorderBottom.hidden = NO; self.groupBorderBottom.frame = NSMakeRect(0, MAX(0, gh - bw), gw, bw);
-   } else {
-    self.groupLayer.cornerRadius = 0;
-    self.groupLayer.maskedCorners = 0;
-    self.groupBorderTop.hidden = YES;
-    self.groupBorderBottom.hidden = YES;
-   }
-   self.groupBorderLeft.hidden = NO; self.groupBorderLeft.frame = NSMakeRect(0, 0, bw, gh);
-   self.groupBorderRight.hidden = NO; self.groupBorderRight.frame = NSMakeRect(MAX(0, gw - bw), 0, bw, gh);
-  }
  } else {
   self.groupLayer.hidden = YES;
  }
@@ -2934,12 +3362,12 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  if(self.isNewTabRow) {
   self.pillLayer.frame = NSZeroRect;
  } else if(self.groupId) {
-  self.pillLayer.frame = NSInsetRect(b, kArdiaGroupInset, 2.5);
+  self.pillLayer.frame = NSInsetRect(b, 3.0, 3.0);
  } else {
   const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (bW <= 100.0);
-  const CGFloat pad = kArdiaRowGap * 0.5; // 1.5pt top & bottom -> 34pt pill + 3pt gap
-  const CGFloat xInset = (self.groupPos == 2 || self.groupPos == 3) ? kArdiaGroupInset : 0.0;
-  const CGFloat botExtra = (self.groupPos == 3) ? kArdiaGroupInset : 0.0;
+  const CGFloat pad = kArdiaRowGap * 0.5;
+  const CGFloat xInset = (self.groupPos == 2 || self.groupPos == 3) ? 4.0 : 0.0;
+  const CGFloat botExtra = (self.groupPos == 3) ? 4.0 : 0.0;
   const NSInteger splitPos = self.owner ? [self.owner splitGroupPositionForTab:self.tabId] : 0;
   if(rail && splitPos == 0) {
    const CGFloat side = MIN(kRailBubble, MIN(bW, bH - 4.0));
@@ -2978,24 +3406,36 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
 
  if(self.groupPos > 0) {
   const BOOL groupHot = self.hovered || (self.owner && self.containerGroupId.length && [self.owner.hoveredGroupId isEqualToString:self.containerGroupId]);
+  const BOOL dropHot = self.owner && self.containerGroupId.length && [self.owner.dropHighlightGroupId isEqualToString:self.containerGroupId];
   const BOOL expanded = (self.groupPos == 1 || self.groupPos == 2 || self.groupPos == 3);
-  // Ardia SIDEBAR_GROUP box: visible subtle tint when expanded or hovered (in Slate's ink palette)
+  const std::string colorId = (self.owner && self.containerGroupId.length) ? [self.owner groupColorIdForGroup:self.containerGroupId] : std::string();
+  NSColor* tint = SlateGroupTintColor(colorId);
+  const BOOL explicitNone = (colorId == "none");
+  NSColor* baseColor = tint ?: ink;
   CGFloat fillAlpha = 0.0;
   CGFloat strokeAlpha = 0.0;
-  if(expanded) {
+  if(dropHot) {
+   fillAlpha = tint ? (dark ? 0.24 : 0.18) : (dark ? 0.14 : 0.09);
+   strokeAlpha = tint ? 0.58 : 0.34;
+  } else if(tint) {
+   // Colored groups keep a soft tinted container box at rest (expanded or collapsed).
+   fillAlpha = dark ? (groupHot ? 0.19 : (expanded ? 0.14 : 0.12)) : (groupHot ? 0.15 : (expanded ? 0.11 : 0.095));
+   strokeAlpha = dark ? (groupHot ? 0.42 : 0.28) : (groupHot ? 0.34 : 0.22);
+  } else if(explicitNone) {
+   if(groupHot) {
+    fillAlpha = dark ? 0.07 : 0.045;
+    strokeAlpha = 0.11;
+   }
+  } else if(expanded) {
    fillAlpha = dark ? (groupHot ? 0.095 : 0.065) : (groupHot ? 0.065 : 0.042);
    strokeAlpha = groupHot ? 0.14 : 0.095;
   } else if(groupHot) {
    fillAlpha = dark ? 0.08 : 0.055;
    strokeAlpha = 0.11;
   }
-  CGColorRef strokeCG = strokeAlpha > 0 ? [ink colorWithAlphaComponent:strokeAlpha].CGColor : NSColor.clearColor.CGColor;
-  self.groupLayer.backgroundColor = fillAlpha > 0 ? [ink colorWithAlphaComponent:fillAlpha].CGColor : NSColor.clearColor.CGColor;
+  CGColorRef strokeCG = strokeAlpha > 0 ? [baseColor colorWithAlphaComponent:strokeAlpha].CGColor : NSColor.clearColor.CGColor;
+  self.groupLayer.backgroundColor = fillAlpha > 0 ? [baseColor colorWithAlphaComponent:fillAlpha].CGColor : NSColor.clearColor.CGColor;
   self.groupLayer.borderColor = strokeCG;
-  self.groupBorderLeft.backgroundColor = strokeCG;
-  self.groupBorderRight.backgroundColor = strokeCG;
-  self.groupBorderTop.backgroundColor = strokeCG;
-  self.groupBorderBottom.backgroundColor = strokeCG;
  }
 
  if(self.isNewTabRow) {
@@ -3006,8 +3446,15 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
  }
 
  if(self.groupId) {
-  if(self.hovered) {
-   self.pillLayer.backgroundColor = [[ink colorWithAlphaComponent:dark ? 0.08 : 0.06] CGColor];
+  const BOOL dropHot = self.owner && [self.owner.dropHighlightGroupId isEqualToString:self.groupId];
+  const std::string colorId = self.owner ? [self.owner groupColorIdForGroup:self.groupId] : std::string();
+  NSColor* tint = SlateGroupTintColor(colorId);
+  if(dropHot) {
+   self.pillLayer.backgroundColor = [[(tint ?: ink) colorWithAlphaComponent:dark ? 0.16 : 0.12] CGColor];
+   self.pillLayer.cornerRadius = MAX(0, kArdiaGroupRadius - kArdiaGroupInset);
+   if(@available(macOS 11.0, *)) self.pillLayer.cornerCurve = kCACornerCurveContinuous;
+  } else if(self.hovered) {
+   self.pillLayer.backgroundColor = [[(tint ?: ink) colorWithAlphaComponent:dark ? 0.10 : 0.07] CGColor];
    self.pillLayer.cornerRadius = MAX(0, kArdiaGroupRadius - kArdiaGroupInset);
    if(@available(macOS 11.0, *)) self.pillLayer.cornerCurve = kCACornerCurveContinuous;
   } else {
@@ -3066,16 +3513,44 @@ typedef NS_ENUM(NSInteger, SlateRowPillStyle) {
    self.pillLayer.borderColor = nil;
   }
  }
+ if(self.owner && self.tabId && self.owner.dropHighlightTabId == self.tabId) {
+  self.pillLayer.cornerRadius = (self.groupPos == 2 || self.groupPos == 3) ? MAX(7.0, kArdiaGroupRadius - kArdiaGroupInset) : kArdiaRowRadius;
+  self.pillLayer.backgroundColor = [[ink colorWithAlphaComponent:dark ? 0.16 : 0.11] CGColor];
+  self.pillLayer.borderWidth = 1.25;
+  self.pillLayer.borderColor = [[ink colorWithAlphaComponent:dark ? 0.45 : 0.32] CGColor];
+ }
 
  [CATransaction commit];
 }
 - (void)mouseDown:(NSEvent*)event {
  if(self.owner && self.groupId && !self.tabId) {
-  ArdiaAnimatePressScale(self.layer, 0.975, YES);
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80LL * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-   ArdiaAnimatePressScale(self.layer, 1.0, NO);
-  });
-  [self.owner toggleGroupCollapsed:self.groupId];
+  if([self.owner.renamingGroupId isEqualToString:self.groupId]) {
+   [super mouseDown:event];
+   return;
+  }
+  if(event.clickCount >= 2) {
+   const NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+   if([self.owner.lastGroupToggleId isEqualToString:self.groupId] && (now - self.owner.lastGroupToggleTime) < 0.45) {
+    // Undo the click-1 collapse silently without fold motion before entering inline rename.
+    self.owner.lastGroupToggleId = nil;
+    self.owner.suppressNextListMotion = YES;
+    [self.owner toggleGroupCollapsed:self.groupId];
+    self.owner.suppressNextListMotion = NO;
+   }
+   [self.owner beginInlineRenameForGroup:self.groupId];
+   return;
+  }
+  self.owner.groupDragStarted = NO;
+  [super mouseDown:event];
+  if(!self.owner.groupDragStarted && ![self.owner.renamingGroupId isEqualToString:self.groupId]) {
+   ArdiaAnimatePressScale(self.layer, 0.975, YES);
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80LL * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+    ArdiaAnimatePressScale(self.layer, 1.0, NO);
+   });
+   self.owner.lastGroupToggleId = self.groupId;
+   self.owner.lastGroupToggleTime = [NSDate timeIntervalSinceReferenceDate];
+   [self.owner toggleGroupCollapsed:self.groupId];
+  }
   return;
  }
  [super mouseDown:event];
@@ -3578,18 +4053,22 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
 }
 @end
 
-@interface SlateSpaceDotButton : NSView
+@interface SlateSpaceDotButton : NSView <NSDraggingDestination>
 @property(weak) SlateDelegate* owner;
 @property(copy) NSString* spaceId;
 @property(copy) NSString* symbolName;
 @property(copy) NSString* spaceName;
+@property(strong) NSColor* accentColor;
 @property BOOL selectedSpace;
 @property BOOL useDotMode;
 @property BOOL hovered;
+@property BOOL dropTargeted;
 @property(strong) NSTrackingArea* trackingArea;
 @property(strong) CALayer* plateLayer;
 @property(strong) CALayer* dotLayer;
 @property(strong) NSImageView* iconView;
+@property NSPoint dragOrigin;
+@property BOOL draggingSpace;
 - (void)updateStyleAnimated:(BOOL)animated;
 @end
 
@@ -3606,6 +4085,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   self.iconView.imageScaling = NSImageScaleProportionallyDown;
   self.iconView.wantsLayer = YES;
   [self addSubview:self.iconView];
+  [self registerForDraggedTypes:@[@"slate.tab.id", @"slate.tab.drag"]];
  }
  return self;
 }
@@ -3629,10 +4109,48 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  [self updateStyleAnimated:YES];
 }
 - (void)mouseDown:(NSEvent*)event {
- ArdiaAnimatePressScale(self.layer, 0.96, YES); // Ardia buttonMotion.iconPressScale
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(85LL * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-  ArdiaAnimatePressScale(self.layer, 1.0, NO);
- });
+ self.dragOrigin = [self.superview convertPoint:event.locationInWindow fromView:nil];
+ self.draggingSpace = NO;
+ ArdiaAnimatePressScale(self.layer, 0.96, YES);
+}
+- (void)mouseDragged:(NSEvent*)event {
+ if(!self.owner || !self.spaceId.length || self.owner.spacesManager.spaces.count < 2) return;
+ NSPoint pt = [self.superview convertPoint:event.locationInWindow fromView:nil];
+ if(!self.draggingSpace && fabs(pt.x - self.dragOrigin.x) >= 8.0) {
+  self.draggingSpace = YES;
+ }
+ if(!self.draggingSpace) return;
+ NSInteger curIdx = [self.owner.spacesManager indexOfSpace:self.spaceId];
+ if(curIdx == NSNotFound) return;
+ NSMutableArray<SlateSpaceDotButton*>* dots = [NSMutableArray array];
+ for(NSView* v in self.superview.subviews) {
+  if([v isKindOfClass:SlateSpaceDotButton.class] && !v.hidden) [dots addObject:(SlateSpaceDotButton*)v];
+ }
+ [dots sortUsingComparator:^NSComparisonResult(SlateSpaceDotButton* a, SlateSpaceDotButton* b) {
+  const CGFloat ax = NSMinX(a.frame), bx = NSMinX(b.frame);
+  return ax < bx ? NSOrderedAscending : (ax > bx ? NSOrderedDescending : NSOrderedSame);
+ }];
+ if(dots.count < 2) return;
+ NSInteger targetIdx = curIdx;
+ for(NSUInteger i = 0; i < dots.count; ++i) {
+  SlateSpaceDotButton* sibling = dots[i];
+  if(pt.x >= NSMinX(sibling.frame) && pt.x <= NSMaxX(sibling.frame)) {
+   targetIdx = (NSInteger)i;
+   break;
+  }
+ }
+ if(targetIdx != curIdx) {
+  [self.owner.spacesManager moveSpace:self.spaceId toIndex:targetIdx];
+  [self.owner refreshSpacesUI];
+  self.dragOrigin = pt;
+ }
+}
+- (void)mouseUp:(NSEvent*)event {
+ (void)event;
+ ArdiaAnimatePressScale(self.layer, 1.0, NO);
+ const BOOL wasDragging = self.draggingSpace;
+ self.draggingSpace = NO;
+ if(wasDragging) return;
  if(self.owner && self.spaceId.length) {
   if(self.selectedSpace) {
    [self.owner showSpaceMenuForSpaceId:self.spaceId fromView:self];
@@ -3642,11 +4160,52 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  }
 }
 - (NSMenu*)menuForEvent:(NSEvent*)event {
+ (void)event;
  if(self.owner && self.spaceId.length) {
   [self.owner showSpaceMenuForSpaceId:self.spaceId fromView:self];
   return nil;
  }
  return [super menuForEvent:event];
+}
+- (TabId)draggedTabIdFromInfo:(id<NSDraggingInfo>)sender {
+ NSPasteboard* pb = sender.draggingPasteboard;
+ NSString* idStr = [pb stringForType:@"slate.tab.id"];
+ if(idStr.length) {
+  unsigned long long v = strtoull(idStr.UTF8String, nullptr, 10);
+  if(v > 0) return (TabId)v;
+ }
+ return 0;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+ if(!self.owner || !self.spaceId.length || self.selectedSpace) return NSDragOperationNone;
+ if(![self draggedTabIdFromInfo:sender]) return NSDragOperationNone;
+ self.dropTargeted = YES;
+ [self updateStyleAnimated:YES];
+ return NSDragOperationMove;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+ if(!self.owner || !self.spaceId.length || self.selectedSpace) return NSDragOperationNone;
+ if(![self draggedTabIdFromInfo:sender]) return NSDragOperationNone;
+ return NSDragOperationMove;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+ (void)sender;
+ self.dropTargeted = NO;
+ [self updateStyleAnimated:YES];
+}
+- (void)draggingEnded:(id<NSDraggingInfo>)sender {
+ (void)sender;
+ self.dropTargeted = NO;
+ [self updateStyleAnimated:YES];
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+ self.dropTargeted = NO;
+ [self updateStyleAnimated:YES];
+ if(!self.owner || !self.spaceId.length || self.selectedSpace) return NO;
+ TabId tid = [self draggedTabIdFromInfo:sender];
+ if(!tid) return NO;
+ [self.owner moveTab:tid toSpaceId:self.spaceId];
+ return YES;
 }
 - (void)layout {
  [super layout];
@@ -3656,20 +4215,20 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  const CGFloat w = NSWidth(self.bounds);
  const CGFloat h = NSHeight(self.bounds);
  NSColor* ink = self.owner.accentInk ?: NSColor.labelColor;
+ NSColor* spaceTint = self.accentColor ?: ink;
 
  [CATransaction begin];
  [CATransaction setDisableActions:YES];
- // Ardia profileSwitcher.holdPlate: dot 16 (radius 8), icon 22 (radius 6)
- const CGFloat plateW = self.useDotMode ? 16.0 : 22.0;
- const CGFloat plateH = self.useDotMode ? 16.0 : 22.0;
+ const CGFloat plateW = self.useDotMode ? 16.0 : 24.0;
+ const CGFloat plateH = self.useDotMode ? 16.0 : 24.0;
  self.plateLayer.frame = NSMakeRect(round((w - plateW) / 2.0), round((h - plateH) / 2.0), plateW, plateH);
- self.plateLayer.cornerRadius = self.useDotMode ? 8.0 : 6.0;
+ self.plateLayer.cornerRadius = self.useDotMode ? 8.0 : 7.0;
  if(@available(macOS 11.0, *)) self.plateLayer.cornerCurve = kCACornerCurveContinuous;
 
  if(self.useDotMode) {
   self.iconView.hidden = YES;
   self.dotLayer.hidden = NO;
-  const CGFloat dotSize = 6.0; // Ardia profileSwitcher.dot
+  const CGFloat dotSize = self.selectedSpace ? 7.0 : 6.0;
   self.dotLayer.frame = NSMakeRect(round((w - dotSize) / 2.0), round((h - dotSize) / 2.0), dotSize, dotSize);
   self.dotLayer.cornerRadius = dotSize * 0.5;
  } else {
@@ -3689,26 +4248,170 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   [CATransaction setAnimationDuration:self.hovered ? kArdiaHoverInDuration : kArdiaHoverOutDuration];
   [CATransaction setAnimationTimingFunction:ArdiaCurveHoverFade()];
  }
- // Ardia exact opacities: icons {1.0, 0.70, 0.42}, dots {0.85, 0.40, 0.20}
  const CGFloat alpha = self.useDotMode
-  ? (self.selectedSpace ? 0.85 : (self.hovered ? 0.40 : 0.20))
-  : (self.selectedSpace ? 1.00 : (self.hovered ? 0.70 : 0.42));
- self.dotLayer.backgroundColor = [ink colorWithAlphaComponent:alpha].CGColor;
+  ? (self.selectedSpace ? 0.92 : (self.hovered ? 0.55 : 0.28))
+  : (self.selectedSpace ? 1.00 : (self.hovered ? 0.78 : 0.44));
+ self.dotLayer.backgroundColor = (self.selectedSpace ? spaceTint : [ink colorWithAlphaComponent:alpha]).CGColor;
  self.iconView.alphaValue = alpha;
- if(self.selectedSpace) {
-  self.plateLayer.backgroundColor = [ink colorWithAlphaComponent:0.12].CGColor;
+ if(self.dropTargeted) {
+  self.plateLayer.backgroundColor = [spaceTint colorWithAlphaComponent:0.24].CGColor;
+  self.plateLayer.borderWidth = 1.5;
+  self.plateLayer.borderColor = [spaceTint colorWithAlphaComponent:0.85].CGColor;
+ } else if(self.selectedSpace) {
+  self.plateLayer.backgroundColor = [spaceTint colorWithAlphaComponent:0.18].CGColor;
+  self.plateLayer.borderWidth = 0.75;
+  self.plateLayer.borderColor = [ink colorWithAlphaComponent:0.12].CGColor;
  } else if(self.hovered) {
-  self.plateLayer.backgroundColor = [ink colorWithAlphaComponent:0.07].CGColor;
+  self.plateLayer.backgroundColor = [ink colorWithAlphaComponent:0.08].CGColor;
+  self.plateLayer.borderWidth = 0.0;
+  self.plateLayer.borderColor = NSColor.clearColor.CGColor;
  } else {
   self.plateLayer.backgroundColor = NSColor.clearColor.CGColor;
+  self.plateLayer.borderWidth = 0.0;
+  self.plateLayer.borderColor = NSColor.clearColor.CGColor;
  }
  [CATransaction commit];
+}
+@end
+
+@interface SlateSpacePillButton : NSButton
+@property(weak) SlateDelegate* owner;
+@property(strong) NSView* dotView;
+@property(strong) NSTextField* nameLabel;
+@property(strong) NSImageView* chevronView;
+@property(strong) NSColor* inkColor;
+@property(strong) NSTrackingArea* hoverArea;
+@property BOOL hovered;
+- (void)configureWithName:(NSString*)name dotColor:(NSColor*)dotColor ink:(NSColor*)ink;
+@end
+
+@implementation SlateSpacePillButton
+- (instancetype)initWithFrame:(NSRect)frame {
+ if(self = [super initWithFrame:frame]) {
+  self.wantsLayer = YES;
+  self.bordered = NO;
+  self.bezelStyle = NSBezelStyleRegularSquare;
+  self.imagePosition = NSNoImage;
+  self.title = @"";
+  self.refusesFirstResponder = YES;
+  self.layer.cornerRadius = 7.0;
+  if(@available(macOS 11.0, *)) self.layer.cornerCurve = kCACornerCurveContinuous;
+
+  self.dotView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 7.0, 7.0)];
+  self.dotView.wantsLayer = YES;
+  self.dotView.layer.cornerRadius = 3.5;
+  [self addSubview:self.dotView];
+
+  self.nameLabel = [NSTextField labelWithString:@""];
+  self.nameLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
+  self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.nameLabel.maximumNumberOfLines = 1;
+  self.nameLabel.usesSingleLineMode = YES;
+  self.nameLabel.cell.wraps = NO;
+  self.nameLabel.cell.scrollable = NO;
+  self.nameLabel.cell.truncatesLastVisibleLine = YES;
+  self.nameLabel.drawsBackground = NO;
+  self.nameLabel.bezeled = NO;
+  self.nameLabel.editable = NO;
+  self.nameLabel.selectable = NO;
+  [self addSubview:self.nameLabel];
+
+  self.chevronView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 9.0, 9.0)];
+  self.chevronView.image = SlateCachedSymbol(@"chevron.up.chevron.down", nil, 8.5, NSFontWeightSemibold);
+  self.chevronView.imageScaling = NSImageScaleProportionallyDown;
+  [self addSubview:self.chevronView];
+ }
+ return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { (void)event; return YES; }
+- (NSView*)hitTest:(NSPoint)point {
+ if(self.hidden || self.alphaValue <= 0.01) return nil;
+ return NSPointInRect(point, self.frame) ? self : nil;
+}
+- (void)updateTrackingAreas {
+ [super updateTrackingAreas];
+ if(self.hoverArea) [self removeTrackingArea:self.hoverArea];
+ self.hoverArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+  options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+  owner:self userInfo:nil];
+ [self addTrackingArea:self.hoverArea];
+}
+- (void)mouseEntered:(NSEvent*)event {
+ (void)event;
+ self.hovered = YES;
+ [self updateHoverAppearance];
+}
+- (void)mouseExited:(NSEvent*)event {
+ (void)event;
+ self.hovered = NO;
+ [self updateHoverAppearance];
+}
+- (void)updateHoverAppearance {
+ if(!self.layer) return;
+ NSColor* ink = self.inkColor ?: NSColor.labelColor;
+ self.layer.backgroundColor = self.hovered
+  ? [ink colorWithAlphaComponent:0.09].CGColor
+  : NSColor.clearColor.CGColor;
+}
+- (void)configureWithName:(NSString*)name dotColor:(NSColor*)dotColor ink:(NSColor*)ink {
+ self.inkColor = ink ?: NSColor.labelColor;
+ self.dotView.layer.backgroundColor = (dotColor ?: NSColor.controlAccentColor).CGColor;
+ self.nameLabel.stringValue = name.length ? name : @"Space";
+ self.nameLabel.textColor = [self.inkColor colorWithAlphaComponent:0.92];
+ self.chevronView.contentTintColor = [self.inkColor colorWithAlphaComponent:0.45];
+ [self updateHoverAppearance];
+ [self invalidateIntrinsicContentSize];
+ [self setNeedsLayout:YES];
+}
+- (NSSize)intrinsicContentSize {
+ NSString* text = self.nameLabel.stringValue.length ? self.nameLabel.stringValue : @"Space";
+ NSDictionary* attrs = @{ NSFontAttributeName: self.nameLabel.font ?: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold] };
+ const CGFloat textW = ceil([text sizeWithAttributes:attrs].width);
+ // padL(6) + dot(7) + gap(6) + text + gap(4) + chevron(9) + padR(6) + safety(2)
+ return NSMakeSize(MAX(48.0, 6.0 + 7.0 + 6.0 + textW + 4.0 + 9.0 + 6.0 + 2.0), 24.0);
+}
+- (void)layout {
+ [super layout];
+ const CGFloat w = NSWidth(self.bounds);
+ const CGFloat h = NSHeight(self.bounds);
+ if(w <= 0 || h <= 0) return;
+
+ const CGFloat padL = 6.0;
+ const CGFloat padR = 6.0;
+ const CGFloat dotSize = 7.0;
+ const CGFloat dotGap = 6.0;
+ const CGFloat chevronW = 9.0;
+ const CGFloat chevronGap = 4.0;
+ const BOOL showChevron = (w >= 56.0);
+
+ self.dotView.frame = NSMakeRect(padL, round((h - dotSize) * 0.5), dotSize, dotSize);
+ self.chevronView.hidden = !showChevron;
+ if(showChevron) {
+  self.chevronView.frame = NSMakeRect(w - padR - chevronW, round((h - 10.0) * 0.5), chevronW, 10.0);
+ }
+
+ const CGFloat titleX = padL + dotSize + dotGap;
+ const CGFloat rightLimit = showChevron ? (w - padR - chevronW - chevronGap) : (w - padR);
+ const CGFloat titleW = MAX(0.0, rightLimit - titleX);
+ const CGFloat titleH = 17.0;
+ self.nameLabel.frame = NSMakeRect(titleX, round((h - titleH) * 0.5), titleW, titleH);
+}
+- (NSMenu*)menuForEvent:(NSEvent*)event {
+ (void)event;
+ if(self.owner && self.owner.spacesManager.currentSpace) {
+  [self.owner showSpaceMenuForSpaceId:self.owner.spacesManager.currentSpace.identifier fromView:self];
+  return nil;
+ }
+ return [super menuForEvent:event];
 }
 @end
 
 @interface SlateSidebarFoot : NSView
 @property(weak, nonatomic) SlateDelegate* owner;
 @property(strong) SlateDoorButton* spaceDoor;
+@property(strong) SlateDoorButton* addSpaceDoor;
 @property(strong) SlateDoorButton* bookmarksDoor;
 @property(strong) SlateDoorButton* downloadsDoor;
 @property(strong) SlateDoorButton* passwordsDoor;
@@ -3727,12 +4430,14 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   [self.layer addSublayer:self.dividerLayer];
   self.spaceDots = [NSMutableArray array];
   self.spaceDoor = [[SlateDoorButton alloc] initWithSymbol:@"house" help:@"Spaces (⌃1–⌃9)" target:self action:@selector(spaceClicked:)];
+  self.addSpaceDoor = [[SlateDoorButton alloc] initWithSymbol:@"plus" help:@"New Space (⌃N)" target:self action:@selector(addSpaceClicked:)];
   self.bookmarksDoor = [[SlateDoorButton alloc] initWithSymbol:@"bookmark" help:@"Bookmarks" target:self action:@selector(bookmarksClicked:)];
   self.downloadsDoor = [[SlateDoorButton alloc] initWithSymbol:@"arrow.down.circle" help:@"Downloads" target:self action:@selector(downloadsClicked:)];
   self.passwordsDoor = [[SlateDoorButton alloc] initWithSymbol:@"key" help:@"Passwords" target:self action:@selector(passwordsClicked:)];
   self.settingsDoor = [[SlateDoorButton alloc] initWithSymbol:@"gearshape" help:@"Settings" target:self action:@selector(settingsClicked:)];
 
   [self addSubview:self.spaceDoor];
+  [self addSubview:self.addSpaceDoor];
   [self addSubview:self.bookmarksDoor];
   [self addSubview:self.downloadsDoor];
   [self addSubview:self.passwordsDoor];
@@ -3744,16 +4449,21 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
 - (void)setOwner:(SlateDelegate*)owner {
  _owner = owner;
  self.spaceDoor.owner = owner;
+ self.addSpaceDoor.owner = owner;
  self.bookmarksDoor.owner = owner;
  self.downloadsDoor.owner = owner;
  self.passwordsDoor.owner = owner;
  self.settingsDoor.owner = owner;
  for(SlateSpaceDotButton* d in self.spaceDots) d.owner = owner;
 }
+- (BOOL)showsSwitcherRowForRail:(BOOL)rail {
+ if(rail) return NO;
+ if(!self.owner.spacesManager.showSpaceSwitcher) return NO;
+ return self.owner.spacesManager.spaces.count >= 2;
+}
 - (CGFloat)preferredHeightForRail:(BOOL)rail {
  if(rail) return 36.0;
- NSArray<SlateSpace*>* spaces = self.owner.spacesManager.spaces;
- return (spaces.count >= 2) ? 64.0 : 41.0; // Ardia PROFILE_DOTS_HEIGHT = 41 (or 2 rows when multi-space)
+ return [self showsSwitcherRowForRail:rail] ? 64.0 : 41.0;
 }
 - (void)layout {
  [super layout];
@@ -3761,8 +4471,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  const CGFloat doorSize = 26.0;
  const CGFloat spacing = 2.0;
  const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (w < 100);
- NSArray<SlateSpace*>* spaces = self.owner.spacesManager.spaces;
- const BOOL showDotsRow = (!rail && spaces.count >= 2);
+ const BOOL showDotsRow = [self showsSwitcherRowForRail:rail];
 
  [CATransaction begin];
  [CATransaction setDisableActions:YES];
@@ -3774,6 +4483,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
 
  if(rail) {
   for(SlateSpaceDotButton* d in self.spaceDots) d.hidden = YES;
+  self.addSpaceDoor.hidden = YES;
   self.spaceDoor.hidden = NO;
   const CGFloat railDoor = 32.0;
   self.spaceDoor.frame = NSMakeRect(round((w - railDoor) / 2.0), 4.0, railDoor, railDoor);
@@ -3791,11 +4501,13 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
 
  if(showDotsRow) {
   self.spaceDoor.hidden = YES;
-  // Row 1 (y=3..31): Ardia centered ProfileDots switcher (26pt icon cells, collapsing to 12pt dots if crowded)
-  const CGFloat room = MAX(20.0, w - 20.0);
+  self.addSpaceDoor.hidden = NO;
+  const CGFloat addW = 22.0;
+  const CGFloat gapToAdd = 4.0;
+  const CGFloat room = MAX(20.0, w - 20.0 - addW - gapToAdd);
   const BOOL useDots = ((CGFloat)self.spaceDots.count * 26.0) > room;
-  const CGFloat cellW = useDots ? 12.0 : 26.0;
-  const CGFloat rowW = cellW * (CGFloat)self.spaceDots.count;
+  const CGFloat cellW = useDots ? 14.0 : 26.0;
+  const CGFloat rowW = cellW * (CGFloat)self.spaceDots.count + gapToAdd + addW;
   CGFloat dx = round((w - rowW) / 2.0);
   for(SlateSpaceDotButton* btn in self.spaceDots) {
    btn.hidden = NO;
@@ -3804,7 +4516,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
    [btn updateStyleAnimated:NO];
    dx += cellW;
   }
-  // Row 2 (y=34..60): clean utility doors centered
+  self.addSpaceDoor.frame = NSMakeRect(dx + gapToAdd, 6.0, addW, 22.0);
   const CGFloat utilW = doorSize * 4.0 + spacing * 3.0;
   CGFloat ux = round((w - utilW) / 2.0);
   const CGFloat uy = 34.0;
@@ -3814,6 +4526,7 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   self.settingsDoor.frame  = NSMakeRect(ux, uy, doorSize, doorSize);
  } else {
   for(SlateSpaceDotButton* d in self.spaceDots) d.hidden = YES;
+  self.addSpaceDoor.hidden = YES;
   self.spaceDoor.hidden = NO;
   const CGFloat y = 7.0;
   CGFloat x = 10.0;
@@ -3826,7 +4539,11 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  }
 }
 - (void)spaceClicked:(id)sender {
+ (void)sender;
  if(self.owner) [self.owner showSpaceMenuForButton:self.spaceDoor];
+}
+- (void)addSpaceClicked:(id)sender {
+ if(self.owner) [self.owner askNewSpace:sender];
 }
 - (void)bookmarksClicked:(id)sender {
  if(self.owner) [self.owner toggleBookmarksBar:sender];
@@ -3867,16 +4584,18 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   btn.spaceId = sp.identifier;
   btn.symbolName = sp.symbol;
   btn.spaceName = sp.name;
+  btn.accentColor = [SlateSpacesManager swatchColorForAccentId:sp.accentId hex:sp.accentHex];
   btn.selectedSpace = [sp.identifier isEqualToString:curId];
   btn.toolTip = (i < 9)
-   ? [NSString stringWithFormat:@"%@ (⌃%lu)", sp.name, (unsigned long)(i + 1)]
-   : sp.name;
+   ? [NSString stringWithFormat:@"%@ (⌃%lu) — drag to reorder, drop tabs to move", sp.name, (unsigned long)(i + 1)]
+   : [NSString stringWithFormat:@"%@ — drag to reorder, drop tabs to move", sp.name];
  }
  const BOOL rail = self.owner ? [self.owner sidebarIconRail] : (NSWidth(self.bounds) < 100);
  if(self.owner.sidebarFootHeight) {
   self.owner.sidebarFootHeight.constant = [self preferredHeightForRail:rail];
  }
  [self.spaceDoor updateStyle];
+ [self.addSpaceDoor updateStyle];
  self.bookmarksDoor.on = self.owner.showBookmarksBar;
  self.downloadsDoor.on = [SlateDownloadsPanel sharedPanel].isVisible;
  [self.bookmarksDoor updateStyle];
@@ -3888,17 +4607,362 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
 }
 @end
 
-@interface SlateGroupHeader : NSView
+@interface SlateNewSpaceSheet : NSPanel <NSTextFieldDelegate>
+@property(copy) void (^onCreate)(NSString* name, NSString* icon, NSString* accentId, BOOL sharesSignIns, NSString* shareSpaceId);
+@property(strong) NSTextField* nameField;
+@property(strong) NSImageView* previewIcon;
+@property(strong) NSView* previewBadge;
+@property(strong) NSTextField* previewTitle;
+@property(strong) NSTextField* previewSub;
+@property(strong) NSSwitch* isolateSwitch;
+@property(strong) NSPopUpButton* sharePopup;
+@property(strong) NSTextField* shareLabel;
+@property(strong) NSMutableArray<NSButton*>* iconButtons;
+@property(strong) NSMutableArray<NSButton*>* swatchButtons;
+@property(copy) NSString* chosenIcon;
+@property(copy) NSString* chosenAccentId;
+@property(strong) NSArray<SlateSpace*>* donorSpaces;
+- (instancetype)initWithSpacesManager:(SlateSpacesManager*)mgr;
+@end
+
+@implementation SlateNewSpaceSheet
+- (instancetype)initWithSpacesManager:(SlateSpacesManager*)mgr {
+ NSRect frame = NSMakeRect(0, 0, 396, 434);
+ if(self = [super initWithContentRect:frame
+                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+                              backing:NSBackingStoreBuffered
+                                defer:NO]) {
+  self.titleVisibility = NSWindowTitleHidden;
+  self.titlebarAppearsTransparent = YES;
+  self.movableByWindowBackground = YES;
+  self.chosenIcon = [mgr freeIcon] ?: @"briefcase";
+  self.chosenAccentId = [mgr unusedAccentId] ?: @"sky";
+  self.iconButtons = [NSMutableArray array];
+  self.swatchButtons = [NSMutableArray array];
+
+  // Collect one representative Space per distinct data store for the optional share picker.
+  NSMutableArray<SlateSpace*>* donors = [NSMutableArray array];
+  NSMutableSet<NSString*>* seenKeys = [NSMutableSet set];
+  for(SlateSpace* sp in mgr.spaces) {
+   NSString* k = [sp resolvedDataStoreKey] ?: @"";
+   if(![seenKeys containsObject:k]) {
+    [seenKeys addObject:k];
+    [donors addObject:sp];
+   }
+  }
+  self.donorSpaces = donors;
+
+  NSVisualEffectView* vfx = [[NSVisualEffectView alloc] initWithFrame:frame];
+  vfx.material = NSVisualEffectMaterialWindowBackground;
+  vfx.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+  vfx.state = NSVisualEffectStateActive;
+  vfx.wantsLayer = YES;
+  self.contentView = vfx;
+
+  const CGFloat pad = 22.0;
+  const CGFloat innerW = frame.size.width - pad * 2.0;
+  CGFloat y = frame.size.height - 26.0;
+
+  // Header
+  NSTextField* heading = [NSTextField labelWithString:@"New Space"];
+  heading.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightSemibold];
+  heading.textColor = NSColor.labelColor;
+  heading.frame = NSMakeRect(pad, y - 20.0, innerW, 22.0);
+  [vfx addSubview:heading];
+  y -= 28.0;
+
+  // Live preview pill card
+  const CGFloat cardH = 58.0;
+  NSView* card = [[NSView alloc] initWithFrame:NSMakeRect(pad, y - cardH, innerW, cardH)];
+  card.wantsLayer = YES;
+  card.layer.cornerRadius = 12.0;
+  if(@available(macOS 11.0, *)) card.layer.cornerCurve = kCACornerCurveContinuous;
+  card.layer.backgroundColor = [NSColor.labelColor colorWithAlphaComponent:0.04].CGColor;
+  card.layer.borderWidth = 0.5;
+  card.layer.borderColor = [NSColor.labelColor colorWithAlphaComponent:0.08].CGColor;
+  [vfx addSubview:card];
+
+  self.previewBadge = [[NSView alloc] initWithFrame:NSMakeRect(12.0, 11.0, 36.0, 36.0)];
+  self.previewBadge.wantsLayer = YES;
+  self.previewBadge.layer.cornerRadius = 9.0;
+  if(@available(macOS 11.0, *)) self.previewBadge.layer.cornerCurve = kCACornerCurveContinuous;
+  [card addSubview:self.previewBadge];
+
+  self.previewIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(8.0, 8.0, 20.0, 20.0)];
+  self.previewIcon.imageScaling = NSImageScaleProportionallyDown;
+  [self.previewBadge addSubview:self.previewIcon];
+
+  self.previewTitle = [NSTextField labelWithString:@"Work"];
+  self.previewTitle.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold];
+  self.previewTitle.textColor = NSColor.labelColor;
+  self.previewTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.previewTitle.frame = NSMakeRect(58.0, 29.0, innerW - 70.0, 18.0);
+  [card addSubview:self.previewTitle];
+
+  self.previewSub = [NSTextField labelWithString:@"Shares cookies & sign-ins"];
+  self.previewSub.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+  self.previewSub.textColor = NSColor.secondaryLabelColor;
+  self.previewSub.lineBreakMode = NSLineBreakByTruncatingTail;
+  self.previewSub.frame = NSMakeRect(58.0, 12.0, innerW - 70.0, 15.0);
+  [card addSubview:self.previewSub];
+  y -= cardH + 16.0;
+
+  // Name input
+  NSTextField* nameLbl = [NSTextField labelWithString:@"NAME"];
+  nameLbl.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
+  nameLbl.textColor = NSColor.tertiaryLabelColor;
+  nameLbl.frame = NSMakeRect(pad, y - 13.0, innerW, 13.0);
+  [vfx addSubview:nameLbl];
+  y -= 17.0;
+
+  self.nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(pad, y - 28.0, innerW, 28.0)];
+  self.nameField.placeholderString = @"Work, Study, Research…";
+  self.nameField.stringValue = @"";
+  self.nameField.font = [NSFont systemFontOfSize:13.0];
+  self.nameField.bezelStyle = NSTextFieldRoundedBezel;
+  self.nameField.delegate = self;
+  [vfx addSubview:self.nameField];
+  y -= 42.0;
+
+  // Icon strip
+  NSTextField* iconLbl = [NSTextField labelWithString:@"ICON"];
+  iconLbl.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
+  iconLbl.textColor = NSColor.tertiaryLabelColor;
+  iconLbl.frame = NSMakeRect(pad, y - 13.0, innerW, 13.0);
+  [vfx addSubview:iconLbl];
+  y -= 18.0;
+
+  NSArray<NSString*>* icons = [SlateSpacesManager availableIcons];
+  const CGFloat iconSz = 26.0;
+  const CGFloat iconGap = 3.5;
+  for(NSUInteger i = 0; i < icons.count; ++i) {
+   NSString* sym = icons[i];
+   NSButton* b = [[NSButton alloc] initWithFrame:NSMakeRect(pad + i * (iconSz + iconGap), y - iconSz, iconSz, iconSz)];
+   b.bordered = NO;
+   b.title = @"";
+   b.wantsLayer = YES;
+   b.layer.cornerRadius = 7.0;
+   if(@available(macOS 11.0, *)) b.layer.cornerCurve = kCACornerCurveContinuous;
+   b.image = SlateCachedSymbol(sym, sym, 12.5, NSFontWeightMedium);
+   b.imagePosition = NSImageOnly;
+   b.tag = (NSInteger)i;
+   b.target = self;
+   b.action = @selector(iconPicked:);
+   [vfx addSubview:b];
+   [self.iconButtons addObject:b];
+  }
+  y -= iconSz + 16.0;
+
+  // Color strip (Slate's 10 signature quiet accents)
+  NSTextField* colorLbl = [NSTextField labelWithString:@"ACCENT"];
+  colorLbl.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
+  colorLbl.textColor = NSColor.tertiaryLabelColor;
+  colorLbl.frame = NSMakeRect(pad, y - 13.0, innerW, 13.0);
+  [vfx addSubview:colorLbl];
+  y -= 18.0;
+
+  NSArray<NSDictionary*>* presets = [SlateSpacesManager accentPresets];
+  const CGFloat swSz = 24.0;
+  const CGFloat swGap = 11.0;
+  for(NSUInteger i = 0; i < presets.count; ++i) {
+   NSDictionary* p = presets[i];
+   NSColor* col = p[@"color"] ?: NSColor.systemGrayColor;
+   NSButton* sb = [[NSButton alloc] initWithFrame:NSMakeRect(pad + i * (swSz + swGap), y - swSz, swSz, swSz)];
+   sb.bordered = NO;
+   sb.title = @"";
+   sb.toolTip = p[@"title"];
+   sb.wantsLayer = YES;
+   sb.layer.cornerRadius = swSz * 0.5;
+   sb.layer.backgroundColor = col.CGColor;
+   sb.tag = (NSInteger)i;
+   sb.target = self;
+   sb.action = @selector(swatchPicked:);
+   [vfx addSubview:sb];
+   [self.swatchButtons addObject:sb];
+  }
+  y -= swSz + 18.0;
+
+  // Data isolation card
+  NSTextField* dataLbl = [NSTextField labelWithString:@"COOKIES & SIGN-INS"];
+  dataLbl.font = [NSFont systemFontOfSize:10.0 weight:NSFontWeightSemibold];
+  dataLbl.textColor = NSColor.tertiaryLabelColor;
+  dataLbl.frame = NSMakeRect(pad, y - 13.0, innerW, 13.0);
+  [vfx addSubview:dataLbl];
+  y -= 17.0;
+
+  const BOOL hasMultiDonors = (self.donorSpaces.count >= 2);
+  const CGFloat dataCardH = hasMultiDonors ? 78.0 : 44.0;
+  NSView* dataCard = [[NSView alloc] initWithFrame:NSMakeRect(pad, y - dataCardH, innerW, dataCardH)];
+  dataCard.wantsLayer = YES;
+  dataCard.layer.cornerRadius = 10.0;
+  if(@available(macOS 11.0, *)) dataCard.layer.cornerCurve = kCACornerCurveContinuous;
+  dataCard.layer.backgroundColor = [NSColor.labelColor colorWithAlphaComponent:0.04].CGColor;
+  dataCard.layer.borderWidth = 0.5;
+  dataCard.layer.borderColor = [NSColor.labelColor colorWithAlphaComponent:0.08].CGColor;
+  [vfx addSubview:dataCard];
+
+  NSTextField* isoLbl = [NSTextField labelWithString:@"Start signed out with separate cookies"];
+  isoLbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
+  isoLbl.textColor = NSColor.labelColor;
+  isoLbl.frame = NSMakeRect(12.0, dataCardH - 30.0, innerW - 68.0, 18.0);
+  [dataCard addSubview:isoLbl];
+
+  self.isolateSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(innerW - 50.0, dataCardH - 33.0, 40.0, 22.0)];
+  self.isolateSwitch.controlSize = NSControlSizeSmall;
+  self.isolateSwitch.state = NSControlStateValueOff;
+  self.isolateSwitch.target = self;
+  self.isolateSwitch.action = @selector(storageToggled:);
+  [dataCard addSubview:self.isolateSwitch];
+
+  if(hasMultiDonors) {
+   NSView* sep = [[NSView alloc] initWithFrame:NSMakeRect(12.0, 36.0, innerW - 24.0, 0.5)];
+   sep.wantsLayer = YES;
+   sep.layer.backgroundColor = [NSColor.separatorColor colorWithAlphaComponent:0.45].CGColor;
+   [dataCard addSubview:sep];
+
+   self.shareLabel = [NSTextField labelWithString:@"Share sign-ins with"];
+   self.shareLabel.font = [NSFont systemFontOfSize:12.0];
+   self.shareLabel.textColor = NSColor.secondaryLabelColor;
+   self.shareLabel.frame = NSMakeRect(12.0, 9.0, 145.0, 18.0);
+   [dataCard addSubview:self.shareLabel];
+
+   self.sharePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(innerW - 156.0, 6.0, 144.0, 24.0) pullsDown:NO];
+   self.sharePopup.controlSize = NSControlSizeSmall;
+   self.sharePopup.font = [NSFont systemFontOfSize:12.0];
+   for(SlateSpace* d in self.donorSpaces) {
+    [self.sharePopup addItemWithTitle:d.name ?: @"Space"];
+    self.sharePopup.lastItem.representedObject = d.identifier;
+   }
+   self.sharePopup.target = self;
+   self.sharePopup.action = @selector(storageToggled:);
+   [dataCard addSubview:self.sharePopup];
+  }
+
+  // Action buttons
+  NSButton* createBtn = [NSButton buttonWithTitle:@"Create Space" target:self action:@selector(createClicked:)];
+  createBtn.bezelStyle = NSBezelStyleRounded;
+  createBtn.keyEquivalent = @"\r";
+  createBtn.frame = NSMakeRect(frame.size.width - pad - 114.0, 18.0, 114.0, 30.0);
+  [vfx addSubview:createBtn];
+
+  NSButton* cancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelClicked:)];
+  cancelBtn.bezelStyle = NSBezelStyleRounded;
+  cancelBtn.keyEquivalent = @"\033";
+  cancelBtn.frame = NSMakeRect(frame.size.width - pad - 114.0 - 82.0, 18.0, 74.0, 30.0);
+  [vfx addSubview:cancelBtn];
+
+  self.initialFirstResponder = self.nameField;
+  [self refreshPreview];
+ }
+ return self;
+}
+- (void)controlTextDidChange:(NSNotification*)obj {
+ (void)obj;
+ [self refreshPreview];
+}
+- (void)iconPicked:(NSButton*)sender {
+ NSArray<NSString*>* icons = [SlateSpacesManager availableIcons];
+ if(sender.tag >= 0 && (NSUInteger)sender.tag < icons.count) {
+  self.chosenIcon = icons[(NSUInteger)sender.tag];
+  [self refreshPreview];
+ }
+}
+- (void)swatchPicked:(NSButton*)sender {
+ NSArray<NSDictionary*>* presets = [SlateSpacesManager accentPresets];
+ if(sender.tag >= 0 && (NSUInteger)sender.tag < presets.count) {
+  self.chosenAccentId = presets[(NSUInteger)sender.tag][@"id"];
+  [self refreshPreview];
+ }
+}
+- (void)storageToggled:(id)sender {
+ (void)sender;
+ const BOOL isolated = (self.isolateSwitch.state == NSControlStateValueOn);
+ self.sharePopup.enabled = !isolated;
+ self.shareLabel.textColor = isolated ? NSColor.tertiaryLabelColor : NSColor.secondaryLabelColor;
+ [self refreshPreview];
+}
+- (void)refreshPreview {
+ NSColor* tint = [SlateSpacesManager swatchColorForAccentId:self.chosenAccentId hex:nil];
+ NSString* rawName = [self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+ self.previewTitle.stringValue = rawName.length ? rawName : @"Work";
+ self.previewBadge.layer.backgroundColor = [tint colorWithAlphaComponent:0.18].CGColor;
+ self.previewBadge.layer.borderWidth = 0.75;
+ self.previewBadge.layer.borderColor = [tint colorWithAlphaComponent:0.35].CGColor;
+ self.previewIcon.image = SlateCachedSymbol(self.chosenIcon ?: @"briefcase", @"Space", 16.0, NSFontWeightSemibold);
+ self.previewIcon.contentTintColor = tint;
+
+ const BOOL isolated = (self.isolateSwitch.state == NSControlStateValueOn);
+ if(isolated) {
+  self.previewSub.stringValue = @"Isolated cookies & sign-ins";
+ } else if(self.sharePopup && self.sharePopup.selectedItem.title.length) {
+  self.previewSub.stringValue = [NSString stringWithFormat:@"Shares sign-ins with %@", self.sharePopup.selectedItem.title];
+ } else {
+  self.previewSub.stringValue = @"Shares cookies & sign-ins";
+ }
+
+ NSArray<NSString*>* icons = [SlateSpacesManager availableIcons];
+ for(NSUInteger i = 0; i < self.iconButtons.count && i < icons.count; ++i) {
+  NSButton* b = self.iconButtons[i];
+  const BOOL sel = [icons[i] isEqualToString:self.chosenIcon];
+  b.contentTintColor = sel ? tint : NSColor.secondaryLabelColor;
+  b.layer.backgroundColor = sel ? [tint colorWithAlphaComponent:0.16].CGColor : NSColor.clearColor.CGColor;
+  b.layer.borderWidth = sel ? 1.0 : 0.0;
+  b.layer.borderColor = sel ? [tint colorWithAlphaComponent:0.45].CGColor : NSColor.clearColor.CGColor;
+ }
+
+ NSArray<NSDictionary*>* presets = [SlateSpacesManager accentPresets];
+ for(NSUInteger i = 0; i < self.swatchButtons.count && i < presets.count; ++i) {
+  NSButton* sb = self.swatchButtons[i];
+  const BOOL sel = [presets[i][@"id"] isEqualToString:self.chosenAccentId];
+  sb.layer.borderWidth = sel ? 2.5 : 0.75;
+  sb.layer.borderColor = sel ? NSColor.labelColor.CGColor : [NSColor.labelColor colorWithAlphaComponent:0.15].CGColor;
+ }
+}
+- (void)createClicked:(id)sender {
+ (void)sender;
+ NSString* name = [self.nameField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+ if(!name.length) name = @"Work";
+ const BOOL shares = (self.isolateSwitch.state != NSControlStateValueOn);
+ NSString* shareWithId = (shares && self.sharePopup) ? self.sharePopup.selectedItem.representedObject : nil;
+ if(self.onCreate) {
+  self.onCreate(name, self.chosenIcon, self.chosenAccentId, shares, shareWithId);
+ }
+ [self.sheetParent endSheet:self returnCode:NSModalResponseOK];
+}
+- (void)cancelClicked:(id)sender {
+ (void)sender;
+ [self.sheetParent endSheet:self returnCode:NSModalResponseCancel];
+}
+@end
+
+@interface SlateGroupRenameBox : NSView
+@end
+@implementation SlateGroupRenameBox
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface SlateGroupHeader : NSView <NSTextFieldDelegate>
 @property(weak) SlateDelegate* owner;
 @property(copy) NSString* groupId;
 @property BOOL collapsed;
 @property BOOL isRail;
+@property BOOL hovering;
+@property BOOL renaming;
+@property BOOL renameHandled;
+@property NSUInteger tabCount;
 @property(strong) NSImageView* folderIcon;
 @property(strong) NSTextField* titleLabel;
+@property(strong) NSView* renameBox;
+@property(strong) NSTextField* renameField;
 @property(strong) NSView* chevronBox;
 @property(strong) NSImageView* chevronView;
+@property(strong) NSTextField* countLabel;
+@property(strong) SlateTabActionButton* addButton;
+@property(strong) SlateTabActionButton* closeButton;
 @property(strong) NSView* railDot;
 - (void)configureWithGroup:(const slate::TabGroup&)group isRail:(BOOL)rail animateChevron:(BOOL)animateChevron;
+- (void)setHeaderHovering:(NSNumber*)flag;
+- (void)focusInlineRename;
 @end
 
 @implementation SlateGroupHeader
@@ -3914,6 +4978,30 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
   [self addSubview:self.titleLabel];
 
+  self.renameBox = [[SlateGroupRenameBox alloc] initWithFrame:NSZeroRect];
+  self.renameBox.wantsLayer = YES;
+  self.renameBox.layer.cornerRadius = 6.0;
+  if(@available(macOS 11.0, *)) self.renameBox.layer.cornerCurve = kCACornerCurveContinuous;
+  self.renameBox.layer.borderWidth = 1.5;
+  self.renameBox.hidden = YES;
+  [self addSubview:self.renameBox];
+
+  self.renameField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+  self.renameField.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+  self.renameField.editable = YES;
+  self.renameField.selectable = YES;
+  self.renameField.bezeled = NO;
+  self.renameField.bordered = NO;
+  self.renameField.drawsBackground = NO;
+  self.renameField.focusRingType = NSFocusRingTypeNone;
+  self.renameField.usesSingleLineMode = YES;
+  self.renameField.lineBreakMode = NSLineBreakByClipping;
+  self.renameField.cell.scrollable = YES;
+  self.renameField.cell.wraps = NO;
+  self.renameField.placeholderString = @"Group name";
+  self.renameField.delegate = self;
+  [self.renameBox addSubview:self.renameField];
+
   self.chevronBox = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
   self.chevronBox.wantsLayer = YES;
   self.chevronView = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10)];
@@ -3921,6 +5009,28 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   self.chevronView.imageScaling = NSImageScaleProportionallyDown;
   [self.chevronBox addSubview:self.chevronView];
   [self addSubview:self.chevronBox];
+
+  self.countLabel = [NSTextField labelWithString:@""];
+  self.countLabel.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+  self.countLabel.alignment = NSTextAlignmentRight;
+  self.countLabel.hidden = YES;
+  [self addSubview:self.countLabel];
+
+  self.addButton = [[SlateTabActionButton alloc] initWithFrame:NSMakeRect(0, 0, 18, 18)];
+  self.addButton.image = SlateCachedSymbol(@"plus", @"New Tab in Group", 10.0, NSFontWeightSemibold);
+  self.addButton.target = self;
+  self.addButton.action = @selector(addTabClicked:);
+  self.addButton.toolTip = @"New Tab in Group";
+  self.addButton.hidden = YES;
+  [self addSubview:self.addButton];
+
+  self.closeButton = [[SlateTabActionButton alloc] initWithFrame:NSMakeRect(0, 0, 18, 18)];
+  self.closeButton.image = SlateCachedSymbol(@"xmark", @"Close Group", 8.5, NSFontWeightSemibold);
+  self.closeButton.target = self;
+  self.closeButton.action = @selector(closeGroupClicked:);
+  self.closeButton.toolTip = @"Close Group (Option-click to Ungroup)";
+  self.closeButton.hidden = YES;
+  [self addSubview:self.closeButton];
 
   self.railDot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 6, 6)];
   self.railDot.wantsLayer = YES;
@@ -3930,28 +5040,128 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  return self;
 }
 - (BOOL)isFlipped { return YES; }
+- (void)addTabClicked:(id)sender {
+ (void)sender;
+ if(self.owner && self.groupId.length) [self.owner newTabInGroup:self.groupId];
+}
+- (void)closeGroupClicked:(id)sender {
+ (void)sender;
+ if(!self.owner || !self.groupId.length) return;
+ if(NSEvent.modifierFlags & NSEventModifierFlagOption) {
+  [self.owner ungroupWithId:self.groupId];
+ } else {
+  [self.owner closeGroupWithId:self.groupId];
+ }
+}
+- (void)setHeaderHovering:(NSNumber*)flag {
+ self.hovering = flag.boolValue;
+ [self layout];
+}
+- (BOOL)sidebarUsesLightInk {
+ NSColor* ink = [self.owner.accentInk colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+ if(ink) {
+  const CGFloat lum = 0.2126 * ink.redComponent + 0.7152 * ink.greenComponent + 0.0722 * ink.blueComponent;
+  return lum > 0.55;
+ }
+ return self.owner ? [self.owner isDarkAppearance] : YES;
+}
+- (void)applyRenameEditorStyle {
+ const BOOL lightInk = [self sidebarUsesLightInk];
+ NSColor* textColor = lightInk ? NSColor.whiteColor : NSColor.blackColor;
+ NSAppearance* app = [NSAppearance appearanceNamed:(lightInk ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+ self.renameBox.appearance = app;
+ self.renameField.appearance = app;
+ self.renameField.textColor = textColor;
+ NSTextView* editor = (NSTextView*)self.renameField.currentEditor;
+ if([editor isKindOfClass:NSTextView.class]) {
+  editor.appearance = app;
+  editor.textColor = textColor;
+  editor.insertionPointColor = textColor;
+  editor.font = self.renameField.font;
+  editor.drawsBackground = NO;
+  editor.typingAttributes = @{
+   NSForegroundColorAttributeName: textColor,
+   NSFontAttributeName: self.renameField.font
+  };
+  [editor setNeedsDisplay:YES];
+ }
+}
+- (void)focusInlineRename {
+ if(!self.renaming || self.renameBox.hidden || !self.window) return;
+ self.renameHandled = NO;
+ [self applyRenameEditorStyle];
+ if(self.window.firstResponder != self.renameField.currentEditor) {
+  [self.window makeFirstResponder:self.renameField];
+  [self.renameField selectText:nil];
+ }
+ [self applyRenameEditorStyle];
+ NSTextView* editor = (NSTextView*)self.renameField.currentEditor;
+ if([editor isKindOfClass:NSTextView.class]) {
+  editor.selectedRange = NSMakeRange(0, editor.string.length);
+  [editor setNeedsDisplay:YES];
+ }
+}
+- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)commandSelector {
+ (void)control; (void)textView;
+ if(commandSelector == @selector(insertNewline:)) {
+  self.renameHandled = YES;
+  [self.owner commitInlineRenameForGroup:self.groupId title:self.renameField.stringValue];
+  return YES;
+ }
+ if(commandSelector == @selector(cancelOperation:)) {
+  self.renameHandled = YES;
+  [self.owner cancelInlineRenameForGroup:self.groupId];
+  return YES;
+ }
+ return NO;
+}
+- (void)controlTextDidEndEditing:(NSNotification*)notification {
+ (void)notification;
+ if(self.renameHandled || !self.renaming) return;
+ self.renameHandled = YES;
+ [self.owner commitInlineRenameForGroup:self.groupId title:self.renameField.stringValue];
+}
 - (void)configureWithGroup:(const slate::TabGroup&)group isRail:(BOOL)rail animateChevron:(BOOL)animateChevron {
  const BOOL wasCollapsed = self.collapsed;
  const BOOL sameGroup = [self.groupId isEqualToString:Text(group.id)];
  self.groupId = Text(group.id);
  self.collapsed = group.collapsed;
  self.isRail = rail;
+ self.renaming = !rail && self.owner.renamingGroupId.length && [self.owner.renamingGroupId isEqualToString:self.groupId];
+ self.tabCount = self.owner ? [self.owner tabCountInGroup:self.groupId] : 0;
+
  NSColor* ink = self.owner.accentInk ?: NSColor.labelColor;
+ NSColor* tint = SlateGroupTintColor(group.color);
  NSString* title = Text(group.title);
  self.titleLabel.stringValue = title.length ? title : @"Group";
  self.titleLabel.textColor = ink;
  self.toolTip = self.titleLabel.stringValue;
 
- // Ardia FolderOrIcon: open folder outline vs closed filled folder tinted with Slate's accent/ink
+ if(self.renaming) {
+  const BOOL editorActive = self.window && self.renameField.currentEditor && self.window.firstResponder == self.renameField.currentEditor;
+  if(!editorActive) {
+   self.renameField.stringValue = title.length ? title : @"";
+  }
+  const BOOL lightInk = [self sidebarUsesLightInk];
+  self.renameBox.layer.backgroundColor = lightInk
+   ? [NSColor colorWithWhite:0.0 alpha:0.38].CGColor
+   : [NSColor colorWithWhite:1.0 alpha:0.92].CGColor;
+  self.renameBox.layer.borderColor = [(tint ?: (lightInk ? [NSColor colorWithWhite:1.0 alpha:0.75] : NSColor.controlAccentColor)) colorWithAlphaComponent:0.85].CGColor;
+  [self applyRenameEditorStyle];
+ }
+
  NSString* folderSym = group.collapsed ? @"folder.fill" : @"folder";
  self.folderIcon.image = SlateCachedSymbol(folderSym, nil, 13.0, NSFontWeightMedium);
- self.folderIcon.contentTintColor = [ink colorWithAlphaComponent:group.collapsed ? 0.78 : 0.90];
- self.chevronView.contentTintColor = [ink colorWithAlphaComponent:0.50]; // Ardia withAlpha(groupTitle, 0.5)
- self.railDot.layer.backgroundColor = [ink colorWithAlphaComponent:0.65].CGColor;
+ self.folderIcon.contentTintColor = tint ?: [ink colorWithAlphaComponent:group.collapsed ? 0.78 : 0.90];
+ self.chevronView.contentTintColor = [ink colorWithAlphaComponent:0.50];
+ self.countLabel.stringValue = self.tabCount > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)self.tabCount] : @"";
+ self.countLabel.textColor = [ink colorWithAlphaComponent:0.45];
+ self.addButton.contentTintColor = [ink colorWithAlphaComponent:0.65];
+ self.closeButton.contentTintColor = [ink colorWithAlphaComponent:0.60];
+ self.railDot.layer.backgroundColor = (tint ?: [ink colorWithAlphaComponent:0.65]).CGColor;
 
  [self layout];
 
- // Ardia chevron rotation: -90deg (collapsed) <-> 0deg (open) over 150ms curve.enter
  const CGFloat targetAngle = group.collapsed ? (CGFloat)(-M_PI_2) : 0.0;
  const CGPoint mid = CGPointMake(NSMidX(self.chevronBox.bounds), NSMidY(self.chevronBox.bounds));
  auto makeRot = [&](CGFloat rad) {
@@ -3971,13 +5181,16 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
   [CATransaction setDisableActions:YES];
   self.chevronBox.layer.transform = targetT;
   [CATransaction commit];
-  [self.chevronBox.layer addAnimation:rot forKey:@"ardiaChevronTurn"];
+  [self.chevronBox.layer addAnimation:rot forKey:@"slateGroupChevronTurn"];
  } else {
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  [self.chevronBox.layer removeAnimationForKey:@"ardiaChevronTurn"];
+  [self.chevronBox.layer removeAnimationForKey:@"slateGroupChevronTurn"];
   self.chevronBox.layer.transform = targetT;
   [CATransaction commit];
+ }
+ if(self.renaming) {
+  dispatch_async(dispatch_get_main_queue(), ^{ [self focusInlineRename]; });
  }
 }
 - (void)layout {
@@ -3987,26 +5200,64 @@ static inline void ArdiaPinGridMetrics(int count, CGFloat sidebarW, BOOL rail, i
  if(self.isRail || w <= 100) {
   self.folderIcon.hidden = YES;
   self.titleLabel.hidden = YES;
+  self.renameBox.hidden = YES;
   self.chevronBox.hidden = YES;
+  self.countLabel.hidden = YES;
+  self.addButton.hidden = YES;
+  self.closeButton.hidden = YES;
   self.railDot.hidden = NO;
   self.railDot.frame = NSMakeRect(round((w - 6.0) / 2.0), round((h - 6.0) / 2.0), 6.0, 6.0);
   return;
  }
  self.railDot.hidden = YES;
  self.folderIcon.hidden = NO;
+
+ const CGFloat iconX = 9.0;
+ const CGFloat iconSize = 16.0;
+ self.folderIcon.frame = NSMakeRect(iconX, round((h - iconSize) / 2.0), iconSize, iconSize);
+ const CGFloat titleX = iconX + iconSize + 8.0;
+
+ if(self.renaming) {
+  self.titleLabel.hidden = YES;
+  self.chevronBox.hidden = YES;
+  self.countLabel.hidden = YES;
+  self.addButton.hidden = YES;
+  self.closeButton.hidden = YES;
+  self.renameBox.hidden = NO;
+  const CGFloat boxH = 24.0;
+  const CGFloat boxW = MAX(48.0, w - titleX - 4.0);
+  self.renameBox.frame = NSMakeRect(titleX - 5.0, round((h - boxH) / 2.0), boxW, boxH);
+  self.renameField.frame = NSMakeRect(5.0, 3.0, MAX(20.0, boxW - 10.0), 18.0);
+  return;
+ }
+
+ self.renameBox.hidden = YES;
  self.titleLabel.hidden = NO;
  self.chevronBox.hidden = NO;
 
- const CGFloat iconX = 11.0;
- const CGFloat iconSize = 16.0;
- self.folderIcon.frame = NSMakeRect(iconX, round((h - iconSize) / 2.0), iconSize, iconSize);
+ const BOOL showActions = self.hovering;
+ const BOOL showCount = !showActions && self.collapsed && self.tabCount > 0;
+ self.addButton.hidden = !showActions;
+ self.closeButton.hidden = !showActions;
+ self.countLabel.hidden = !showCount;
 
- const CGFloat titleX = iconX + iconSize + 7.0;
- const CGFloat maxTitleW = MAX(20.0, w - titleX - 24.0);
- const NSSize fitSize = [self.titleLabel sizeThatFits:NSMakeSize(maxTitleW, 18.0)];
+ CGFloat trailingReserve = 24.0;
+ if(showActions) {
+  const CGFloat btnSize = 18.0;
+  const CGFloat btnY = round((h - btnSize) / 2.0);
+  self.closeButton.frame = NSMakeRect(w - btnSize - 6.0, btnY, btnSize, btnSize);
+  self.addButton.frame = NSMakeRect(w - btnSize * 2.0 - 9.0, btnY, btnSize, btnSize);
+  trailingReserve = btnSize * 2.0 + 28.0;
+ } else if(showCount) {
+  self.countLabel.frame = NSMakeRect(w - 30.0, round((h - 14.0) / 2.0), 22.0, 14.0);
+  trailingReserve = 40.0;
+ }
+
+ const CGFloat maxTitleW = MAX(20.0, w - titleX - trailingReserve);
+ const NSSize fitSize = [self.titleLabel sizeThatFits:NSMakeSize(maxTitleW, 16.0)];
  const CGFloat titleW = MIN(maxTitleW, ceil(fitSize.width));
- self.titleLabel.frame = NSMakeRect(titleX, round((h - 18.0) / 2.0), titleW, 18.0);
- self.chevronBox.frame = NSMakeRect(titleX + titleW + 5.0, round((h - 10.0) / 2.0), 10.0, 10.0);
+ self.titleLabel.frame = NSMakeRect(titleX, round((h - 16.0) / 2.0), titleW, 16.0);
+ self.chevronBox.frame = NSMakeRect(titleX + titleW + 5.0, round((h - 10.0) / 2.0) + 0.5, 10.0, 10.0);
  self.chevronView.frame = self.chevronBox.bounds;
 }
 @end
@@ -4582,6 +5833,9 @@ typedef NS_ENUM(NSInteger, SlateSuggestionKind) {
  SlateSuggestionKindCommand=6,
  SlateSuggestionKindSuggested=7,
  SlateSuggestionKindOpen=3,     // open tab dot icon (5px circle)
+ SlateSuggestionKindCalc=8,     // calculator / unit conversion
+ SlateSuggestionKindCreate=9,   // quick create shortcut (docs.new, etc.)
+ SlateSuggestionKindBang=10,    // !bang search shortcut
 };
 @interface SlateSuggestion : NSObject
 @property(copy) NSString* title;
@@ -4602,12 +5856,29 @@ typedef NS_ENUM(NSInteger, SlateSuggestionKind) {
 + (instancetype)offer:(NSDictionary<NSString*,NSString*>*)offer {
  SlateSuggestion* item=[self new]; item.payload=offer;
  NSString* kind=offer[@"kind"];
- item.kind=(SlateSuggestionKind)[@{@"visited":@(SlateSuggestionKindHistory),@"seed":@(SlateSuggestionKindURL),@"bookmark":@(SlateSuggestionKindBookmark),@"search":@(SlateSuggestionKindSearch),@"suggested":@(SlateSuggestionKindSuggested),@"command":@(SlateSuggestionKindCommand)}[kind] integerValue];
+ NSDictionary* kindMap=@{
+  @"visited":@(SlateSuggestionKindHistory),
+  @"seed":@(SlateSuggestionKindURL),
+  @"url":@(SlateSuggestionKindURL),
+  @"bookmark":@(SlateSuggestionKindBookmark),
+  @"search":@(SlateSuggestionKindSearch),
+  @"suggested":@(SlateSuggestionKindSuggested),
+  @"command":@(SlateSuggestionKindCommand),
+  @"open":@(SlateSuggestionKindOpen),
+  @"calc":@(SlateSuggestionKindCalc),
+  @"create":@(SlateSuggestionKindCreate),
+  @"bang":@(SlateSuggestionKindBang),
+ };
+ item.kind=(SlateSuggestionKind)[kindMap[kind] integerValue];
  NSString* key=offer[@"key"] ?: @"";
- item.title=![kind isEqual:@"suggested"] && [key.lowercaseString hasPrefix:@"www."] ? [key substringFromIndex:4] : key;
+ item.title=(![kind isEqual:@"suggested"] && ![kind isEqual:@"calc"] && [key.lowercaseString hasPrefix:@"www."]) ? [key substringFromIndex:4] : key;
  item.subtitle=offer[@"title"] ?: @"";
- item.query=([kind isEqual:@"search"] || [kind isEqual:@"suggested"]) ? key : (offer[@"url"] ?: @"");
+ if([kind isEqual:@"command"]) {
+  item.subtitle=@"";
+ }
+ item.query=([kind isEqual:@"search"] || [kind isEqual:@"suggested"] || [kind isEqual:@"bang"]) ? key : (offer[@"url"] ?: @"");
  item.command=offer[@"command"];
+ if(offer[@"tabId"].length) item.tabId=(TabId)strtoull(offer[@"tabId"].UTF8String, NULL, 10);
  return item;
 }
 + (instancetype)search:(NSString*)title query:(NSString*)query {
@@ -4647,11 +5918,25 @@ typedef NS_ENUM(NSInteger, SlateSuggestionKind) {
 @end
 @implementation SlateSuggestRow
 - (instancetype)initWithItem:(SlateSuggestion*)item owner:(SlateDelegate*)owner {
- NSString* kind=item.kind==SlateSuggestionKindSite ? @"site" : item.kind==SlateSuggestionKindOpen ? @"open" : item.payload[@"kind"] ?: (item.kind==SlateSuggestionKindSearch ? @"search" : @"visited");
+ NSString* kind=item.kind==SlateSuggestionKindSite ? @"site"
+  : item.kind==SlateSuggestionKindOpen ? @"open"
+  : item.kind==SlateSuggestionKindCalc ? @"calc"
+  : item.kind==SlateSuggestionKindCreate ? @"create"
+  : item.kind==SlateSuggestionKindBang ? @"bang"
+  : (item.payload[@"kind"] ?: (item.kind==SlateSuggestionKindSearch ? @"search" : @"visited"));
  __weak SlateDelegate* weakOwner=owner;
- NSImage* icon=([kind isEqual:@"search"] || [kind isEqual:@"site"]) ? [owner cachedOmniboxIcon:item.payload[@"url"] ?: item.site[@"host"]] : nil;
+ NSImage* icon=([kind isEqual:@"search"] || [kind isEqual:@"site"] || [kind isEqual:@"open"] || [kind isEqual:@"visited"] || [kind isEqual:@"bookmark"] || [kind isEqual:@"url"])
+  ? [owner cachedOmniboxIcon:item.payload[@"url"] ?: item.site[@"host"]] : nil;
  self=[super initWithTitle:item.title detail:item.subtitle kind:kind image:icon action:^{ [weakOwner pickSuggestion:item]; }];
- if(self) { _owner=owner; _item=item; }
+ if(self) {
+  _owner=owner; _item=item;
+  if(item.payload[@"badge"].length) self.badgeText=item.payload[@"badge"];
+  else if(item.kind==SlateSuggestionKindCommand && item.payload[@"title"].length) self.badgeText=item.payload[@"title"];
+  if([item.payload[@"visited"] isEqual:@"1"] && item.kind!=SlateSuggestionKindOpen && item.payload[@"url"].length) {
+   NSString* url=item.payload[@"url"];
+   self.removeAction=^{ [weakOwner removeVisitedSuggestionURL:url]; };
+  }
+ }
  return self;
 }
 @end
@@ -5367,6 +6652,7 @@ static SlateThemePanel* s_sharedThemePanel = nil;
    strongPanel.slateDelegate.accentId = @"custom";
    strongPanel.slateDelegate.accentHex = [strongPanel->_card.canvas primaryHex];
    strongPanel.slateDelegate.accentHex2 = [strongPanel->_card.canvas secondaryHex];
+   [strongPanel.slateDelegate syncCurrentSpaceAccentFromGlobal];
    [strongPanel.slateDelegate applyPlateChrome];
    [strongPanel.slateDelegate persistUiPrefs];
    [strongPanel.slateDelegate rebuildAccentMenu];
@@ -5380,6 +6666,7 @@ static SlateThemePanel* s_sharedThemePanel = nil;
    strongPanel.slateDelegate.accentId = @"custom";
    strongPanel.slateDelegate.accentHex = [strongPanel->_card.canvas primaryHex];
    strongPanel.slateDelegate.accentHex2 = [strongPanel->_card.canvas secondaryHex];
+   [strongPanel.slateDelegate syncCurrentSpaceAccentFromGlobal];
    [strongPanel.slateDelegate applyPlateChrome];
    [strongPanel.slateDelegate persistUiPrefs];
    [strongPanel.slateDelegate rebuildAccentMenu];
@@ -5421,17 +6708,20 @@ static SlateThemePanel* s_sharedThemePanel = nil;
  const BOOL systemDark = [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]] isEqualToString:NSAppearanceNameDarkAqua];
  const BOOL isDark = (self.slateDelegate.themeMode == 1) ? NO : ((self.slateDelegate.themeMode == 2) ? YES : systemDark);
 
- NSColor* col = ChromeAccent(self.slateDelegate.accentId, self.slateDelegate.accentHex, isDark);
+ NSString* effId = [self.slateDelegate effectiveAccentId];
+ NSString* effHex = [self.slateDelegate effectiveAccentHex];
+ NSString* effHex2 = [self.slateDelegate effectiveAccentHex2];
+ NSColor* col = ChromeAccent(effId, effHex, isDark);
  _card.canvas.accentColor = col;
  _card.canvas.graniteIntensity = self.slateDelegate.graniteIntensity;
  _card.canvas.themeMode = self.slateDelegate.themeMode;
- if(self.slateDelegate.accentHex.length) {
-  [_card.canvas setPrimaryHex:self.slateDelegate.accentHex secondaryHex:self.slateDelegate.accentHex2 ?: @""];
+ if(effHex.length) {
+  [_card.canvas setPrimaryHex:effHex secondaryHex:effHex2 ?: @""];
  }
  [_card.canvas setNeedsDisplay:YES];
 
  NSString* currentSelHex = [_card.canvas selectedBubbleHex];
- _card.swatchRow.selectedHex = currentSelHex.length ? currentSelHex : (self.slateDelegate.accentHex.length ? self.slateDelegate.accentHex : HexFromColor(col));
+ _card.swatchRow.selectedHex = currentSelHex.length ? currentSelHex : (effHex.length ? effHex : HexFromColor(col));
 
  _card.wavySlider.value = self.slateDelegate.graniteIntensity;
  _card.granitePreview.intensity = self.slateDelegate.graniteIntensity;
@@ -5798,7 +7088,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
     : ((self.owner && self.owner.themeMode == 2) ? YES
     : [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]] isEqualToString:NSAppearanceNameDarkAqua]));
 
-  NSColor* accent = isIncog ? ColorSRGB(0.45, 0.34, 0.85) : ChromeAccent(self.owner.accentId, self.owner.accentHex, isDark);
+  NSColor* accent = isIncog ? ColorSRGB(0.45, 0.34, 0.85) : ChromeAccent([self.owner effectiveAccentId], [self.owner effectiveAccentHex], isDark);
   NSColor* srgb = [accent colorUsingColorSpace:NSColorSpace.sRGBColorSpace] ?: accent;
   CGFloat r = 0, g = 0, b = 0, a = 1;
   [srgb getRed:&r green:&g blue:&b alpha:&a];
@@ -5998,6 +7288,41 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   NSEventModifierFlags flags = (event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask);
   id responder = [event.window firstResponder];
   BOOL isEditingText = [responder isKindOfClass:[NSTextView class]] || [responder isKindOfClass:[NSTextField class]];
+
+  // Link Peek keyboard shortcuts (Esc / ⌘W close, ⌘O open as tab, ⌥⌘O open in split, ⌘[/⌘]/⌘←/⌘→/⌘R)
+  if(delegate.peekStage && delegate.peekStage.isActive && (!event.window || event.window == delegate.window)) {
+   if(event.keyCode == 53) { // Esc
+    [delegate.peekStage dismissAnimated:YES];
+    return;
+   }
+   const BOOL cmdOnly = (flags & NSEventModifierFlagCommand) && !(flags & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift));
+   const BOOL cmdOpt = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagOption)) == (NSEventModifierFlagCommand | NSEventModifierFlagOption) && !(flags & (NSEventModifierFlagControl | NSEventModifierFlagShift));
+   NSString* lowChars = event.charactersIgnoringModifiers.lowercaseString;
+   if(cmdOnly && [lowChars isEqualToString:@"w"]) {
+    [delegate.peekStage dismissAnimated:YES];
+    return;
+   }
+   if(cmdOnly && [lowChars isEqualToString:@"o"]) {
+    [delegate.peekStage promoteToTab];
+    return;
+   }
+   if(cmdOpt && [lowChars isEqualToString:@"o"]) {
+    [delegate.peekStage promoteToSplit];
+    return;
+   }
+   if(cmdOnly && ([lowChars isEqualToString:@"["] || (!isEditingText && event.keyCode == 123))) {
+    [delegate.peekStage goBack];
+    return;
+   }
+   if(cmdOnly && ([lowChars isEqualToString:@"]"] || (!isEditingText && event.keyCode == 124))) {
+    [delegate.peekStage goForward];
+    return;
+   }
+   if(cmdOnly && [lowChars isEqualToString:@"r"]) {
+    [delegate.peekStage reloadPage];
+    return;
+   }
+  }
 
   // Back & Forward keyboard shortcuts: Command + Left/Right Arrow
   if(!isEditingText && (flags & NSEventModifierFlagCommand) && !(flags & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift))) {
@@ -6465,7 +7790,14 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self.pageContainer addSubview:self.homeView];
 }
 - (void)showSuggestionsForCard:(SlateOmniboxCard*)card query:(NSString*)query { [self.owner showSuggestionsForCard:card query:query]; }
+- (NSString*)completionForCard:(SlateOmniboxCard*)card query:(NSString*)query { return [self.owner completionForCard:card query:query]; }
+- (NSDictionary<NSString*,NSString*>*)exactSiteScopeForCard:(SlateOmniboxCard*)card query:(NSString*)query { return [self.owner exactSiteScopeForCard:card query:query]; }
 - (void)moveSuggestionDelta:(NSInteger)delta { [self.owner moveSuggestionDelta:delta]; }
+- (void)jumpSuggestionToEdge:(BOOL)toEnd { [self.owner jumpSuggestionToEdge:toEnd]; }
+- (BOOL)deleteSelectedSuggestion { return [self.owner deleteSelectedSuggestion]; }
+- (NSString*)sanitizeOmniboxPaste:(NSString*)text { return [self.owner sanitizeOmniboxPaste:text]; }
+- (NSDictionary<NSString*,NSString*>*)classifyOmniboxPaste:(NSString*)text { return [self.owner classifyOmniboxPaste:text]; }
+- (void)performOmniboxPasteAction:(NSDictionary<NSString*,NSString*>*)action card:(SlateOmniboxCard*)card { [self.owner performOmniboxPasteAction:action card:card]; }
 - (void)hideSuggestions { [self.owner hideSuggestions]; }
 - (void)submitOmniboxCard:(SlateOmniboxCard*)card { [self.owner submitOmniboxCard:card]; }
 - (void)showSiteInformation:(id)sender {
@@ -6528,7 +7860,12 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 @end
 
-@implementation SlateDelegate
+@implementation SlateDelegate {
+ NSTimeInterval _spaceSwipeHistTime[24];
+ CGFloat _spaceSwipeHistOffset[24];
+ int _spaceSwipeHistCount;
+ int _spaceSwipeDetent;
+}
 
 - (void)ensureTabSwitcher {
  if(!self.tabSwitcher) {
@@ -6676,16 +8013,27 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  field.drawsBackground=NO; return field;
 }
 - (std::vector<TabId>)orderedIds {
- std::vector<TabId> pinned, grouped, rest;
+ std::vector<TabId> pinned, body;
  std::set<TabId> seen;
+ std::set<std::string> emittedGroups;
  for(const auto& tab:model.tabs()) if(tab.pinned && !self.detachedTabs[@(tab.id)]) { pinned.push_back(tab.id); seen.insert(tab.id); }
- for(const auto& group:model.groups())
-  for(const auto& tab:model.tabs()) if(!self.detachedTabs[@(tab.id)] && !seen.contains(tab.id) && tab.group_id==group.id) {
-   grouped.push_back(tab.id); seen.insert(tab.id);
+ for(const auto& tab:model.tabs()) {
+  if(self.detachedTabs[@(tab.id)] || seen.contains(tab.id)) continue;
+  if(!tab.group_id.empty() && model.find_group(tab.group_id)) {
+   if(emittedGroups.insert(tab.group_id).second) {
+    for(const auto& member:model.tabs()) {
+     if(!self.detachedTabs[@(member.id)] && !member.pinned && !seen.contains(member.id) && member.group_id==tab.group_id) {
+      body.push_back(member.id);
+      seen.insert(member.id);
+     }
+    }
+   }
+  } else {
+   body.push_back(tab.id);
+   seen.insert(tab.id);
   }
- for(const auto& tab:model.tabs()) if(!self.detachedTabs[@(tab.id)] && !seen.contains(tab.id)) rest.push_back(tab.id);
- pinned.insert(pinned.end(),grouped.begin(),grouped.end());
- pinned.insert(pinned.end(),rest.begin(),rest.end());
+ }
+ pinned.insert(pinned.end(), body.begin(), body.end());
  return pinned;
 }
 - (BOOL)isSidebarSearchActive {
@@ -6728,22 +8076,45 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  }
  if(self.sidebarSearchEmpty) self.sidebarSearchEmpty.hidden=YES;
  std::set<TabId> placed;
- for(TabId id:[self orderedIds]) {
-  const auto* tab=model.find(id);
-  if(tab && tab->pinned) { placed.insert(id); }
+ std::set<std::string> emittedGroups;
+ const TabId activeId = model.selected();
+ const auto activePair = workspace.pair_for(activeId);
+ for(const auto& tab:model.tabs()) {
+  if(tab.pinned && !self.detachedTabs[@(tab.id)]) placed.insert(tab.id);
  }
- for(const auto& group:model.groups()) {
-  if(!rail) rows.push_back({SideRow::Kind::Group,0,group.id});
-  if(group.collapsed && !rail) {
-   for(const auto& tab:model.tabs()) if(tab.group_id==group.id) placed.insert(tab.id);
-   continue;
-  }
-  for(const auto& tab:model.tabs()) if(!self.detachedTabs[@(tab.id)] && !placed.contains(tab.id) && tab.group_id==group.id) {
+ for(const auto& tab:model.tabs()) {
+  if(self.detachedTabs[@(tab.id)] || placed.contains(tab.id)) continue;
+  const auto* group = !tab.group_id.empty() ? model.find_group(tab.group_id) : nullptr;
+  if(group) {
+   if(!emittedGroups.insert(group->id).second) continue;
+   if(!rail) rows.push_back({SideRow::Kind::Group,0,group->id});
+   std::vector<TabId> members;
+   for(const auto& m:model.tabs()) {
+    if(!self.detachedTabs[@(m.id)] && !m.pinned && !placed.contains(m.id) && m.group_id==group->id) {
+     members.push_back(m.id);
+     placed.insert(m.id);
+    }
+   }
+   if(group->collapsed && !rail) {
+    // Keep the active tab (and its visible split partner if in this group) visible beneath a collapsed header.
+    for(TabId mid : members) {
+     const BOOL isShownActive = (mid == activeId) || (activePair && activePair->contains(mid));
+     if(isShownActive) rows.push_back({SideRow::Kind::Tab,mid,{}});
+    }
+   } else {
+    for(TabId mid : members) rows.push_back({SideRow::Kind::Tab,mid,{}});
+   }
+  } else {
    rows.push_back({SideRow::Kind::Tab,tab.id,{}});
    placed.insert(tab.id);
   }
  }
- for(TabId id:[self orderedIds]) if(!placed.contains(id)) rows.push_back({SideRow::Kind::Tab,id,{}});
+ // Preserve any newly-created empty group headers (e.g., while inline renaming).
+ if(!rail) {
+  for(const auto& group:model.groups()) {
+   if(!emittedGroups.contains(group.id)) rows.push_back({SideRow::Kind::Group,0,group.id});
+  }
+ }
  rows.push_back({SideRow::Kind::NewTab,0,{}});
  return rows;
 }
@@ -6884,7 +8255,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  {
   const BOOL systemDark=[[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]] isEqualToString:NSAppearanceNameDarkAqua];
   const BOOL isDark=(self.themeMode==1) ? NO : ((self.themeMode==2) ? YES : systemDark);
-  self.window.backgroundColor=ChromeAccent(self.accentId, self.accentHex, isDark);
+  self.window.backgroundColor=ChromeAccent([self effectiveAccentId], [self effectiveAccentHex], isDark);
  }
  [self.window setFrameAutosaveName:@"SlateMainWindow"];
  if(self.window.frame.size.width < 600 || self.window.frame.size.height < 400) {
@@ -6970,6 +8341,8 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   name:NSApplicationDidBecomeActiveNotification object:NSApp];
  [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(downloadStarted:)
   name:SlateDownloadStartedNotification object:SlateDownloadManager.sharedManager];
+ [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(askChatGPTFromPage:)
+  name:SlateAskChatGPTFromPageNotification object:nil];
  self.titlebar=[[SlateDragRegion alloc] initWithFrame:NSZeroRect];
  self.titlebar.translatesAutoresizingMaskIntoConstraints=NO;
  self.titlebar.wantsLayer=YES;
@@ -7012,6 +8385,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.tabPills.layer.masksToBounds=NO;
  self.splitTabShapeLayers=[NSMutableArray array];
  self.splitTabSeparatorLayers=[NSMutableArray array];
+ self.groupTabRailLayers=[NSMutableArray array];
  [self.tabPills setContentHuggingPriority:NSLayoutPriorityFittingSizeCompression forOrientation:NSLayoutConstraintOrientationHorizontal];
  [self.tabPills setContentCompressionResistancePriority:NSLayoutPriorityFittingSizeCompression forOrientation:NSLayoutConstraintOrientationHorizontal];
  [self.tabCluster addSubview:self.tabPills];
@@ -7085,10 +8459,28 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.bookmarkButton.translatesAutoresizingMaskIntoConstraints=NO;
  self.bookmarkButton.toolTip=@"Bookmarks (⌘D to toggle, click for dropdown)";
  self.bookmarkButton.refusesFirstResponder=YES;
+ NSImage* chatIcon=nil;
+ if(@available(macOS 11.0, *)) {
+  NSImageSymbolConfiguration* cfg=[NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightRegular];
+  chatIcon=[[NSImage imageWithSystemSymbolName:@"bubble.left" accessibilityDescription:@"Assistant"] imageWithSymbolConfiguration:cfg];
+ }
+ if(!chatIcon) {
+  chatIcon=[NSImage imageWithSystemSymbolName:@"message" accessibilityDescription:@"Assistant"];
+ }
+ self.chatPanelButton=[NSButton buttonWithImage:chatIcon target:self action:@selector(toggleChatPanel:)];
+ self.chatPanelButton.bezelStyle=NSBezelStyleInline; self.chatPanelButton.bordered=NO;
+ self.chatPanelButton.imagePosition=NSImageOnly;
+ self.chatPanelButton.translatesAutoresizingMaskIntoConstraints=NO;
+ self.chatPanelButton.toolTip=@"Assistant (⌘⇧A)";
+ self.chatPanelButton.refusesFirstResponder=YES;
+ NSNumber* savedChatW = [NSUserDefaults.standardUserDefaults objectForKey:@"SlateChatPanelWidth"];
+ self.chatPanelWidth = savedChatW ? MIN(MAX(savedChatW.doubleValue, 320.0), 620.0) : 400.0;
  self.downloadButton=[[SlateDownloadButton alloc] initWithFrame:NSMakeRect(0,0,22,22)];
  self.downloadButton.translatesAutoresizingMaskIntoConstraints=NO;
  self.downloadButton.owner=self;
  [NSLayoutConstraint activateConstraints:@[
+  [self.chatPanelButton.widthAnchor constraintEqualToConstant:22],
+  [self.chatPanelButton.heightAnchor constraintEqualToConstant:22],
   [self.downloadButton.widthAnchor constraintEqualToConstant:22],
   [self.downloadButton.heightAnchor constraintEqualToConstant:22],
   [self.shieldsButton.widthAnchor constraintEqualToConstant:22],
@@ -7198,7 +8590,15 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   self.sidebarWidth
  ]];
  NSScrollView* scroll=[[NSScrollView alloc] initWithFrame:NSZeroRect];
- scroll.drawsBackground=NO; scroll.hasVerticalScroller=YES; scroll.borderType=NSNoBorder;
+ scroll.wantsLayer=YES;
+ scroll.drawsBackground=NO;
+ scroll.hasVerticalScroller=NO;
+ scroll.hasHorizontalScroller=NO;
+ scroll.autohidesScrollers=YES;
+ scroll.scrollerStyle=NSScrollerStyleOverlay;
+ if(scroll.verticalScroller) scroll.verticalScroller.hidden=YES;
+ if(scroll.horizontalScroller) scroll.horizontalScroller.hidden=YES;
+ scroll.borderType=NSNoBorder;
  scroll.translatesAutoresizingMaskIntoConstraints=NO;
  self.sidebarScrollView=scroll;
  self.tabList=[[SlateSidebarTable alloc] initWithFrame:NSZeroRect];
@@ -7217,7 +8617,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.tabList.allowsEmptySelection=YES; self.tabList.accessibilityLabel=@"Tabs";
  scroll.hasHorizontalScroller=NO;
  scroll.horizontalScrollElasticity=NSScrollElasticityNone;
- [self.tabList registerForDraggedTypes:@[@"slate.tab.drag"]];
+ [self.tabList registerForDraggedTypes:@[@"slate.tab.drag", @"slate.tab.id", @"slate.group.id"]];
  [self.tabList setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
  self.tabList.menu=[[NSMenu alloc] init]; self.tabList.menu.delegate=self;
  scroll.documentView=self.tabList; [self.sidebar addSubview:scroll];
@@ -7244,29 +8644,24 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.sidebarDrag.translatesAutoresizingMaskIntoConstraints=NO;
  self.sidebarDrag.clipsToBounds=YES;
  [self.sidebar addSubview:self.sidebarDrag];
- // Ardia ProfileIndicator: semibold Space name pill in sidebar header (right of traffic lights)
- self.sidebarSpacePill=[[NSButton alloc] initWithFrame:NSZeroRect];
+ // Space name pill in sidebar header (right of traffic lights)
+ SlateSpacePillButton* spacePill=[[SlateSpacePillButton alloc] initWithFrame:NSZeroRect];
+ spacePill.owner=self;
+ self.sidebarSpacePill=spacePill;
  self.sidebarSpacePill.translatesAutoresizingMaskIntoConstraints=NO;
- self.sidebarSpacePill.bordered=NO;
- self.sidebarSpacePill.bezelStyle=NSBezelStyleRegularSquare;
- self.sidebarSpacePill.font=[NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
- self.sidebarSpacePill.alignment=NSTextAlignmentLeft;
- self.sidebarSpacePill.lineBreakMode=NSLineBreakByTruncatingTail;
- self.sidebarSpacePill.refusesFirstResponder=YES;
- self.sidebarSpacePill.wantsLayer=YES;
- self.sidebarSpacePill.layer.cornerRadius=8.0;
- if(@available(macOS 11.0, *)) self.sidebarSpacePill.layer.cornerCurve=kCACornerCurveContinuous;
+ [self.sidebarSpacePill setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+ [self.sidebarSpacePill setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
  self.sidebarSpacePill.target=self;
  self.sidebarSpacePill.action=@selector(sidebarSpacePillClicked:);
  self.sidebarSpacePill.toolTip=@"Switch between Spaces (⌃1–⌃9)";
  self.sidebarSpacePill.hidden=YES;
  [self.sidebarDrag addSubview:self.sidebarSpacePill];
- self.sidebarSpacePillLeading=[self.sidebarSpacePill.leadingAnchor constraintEqualToAnchor:self.sidebarDrag.leadingAnchor constant:90.0];
+ self.sidebarSpacePillLeading=[self.sidebarSpacePill.leadingAnchor constraintEqualToAnchor:self.sidebarDrag.leadingAnchor constant:78.0];
  [NSLayoutConstraint activateConstraints:@[
   self.sidebarSpacePillLeading,
-  [self.sidebarSpacePill.trailingAnchor constraintLessThanOrEqualToAnchor:self.sidebarDrag.trailingAnchor constant:-10.0],
-  [self.sidebarSpacePill.topAnchor constraintEqualToAnchor:self.sidebarDrag.topAnchor constant:11.0],
-  [self.sidebarSpacePill.heightAnchor constraintEqualToConstant:26.0]
+  [self.sidebarSpacePill.trailingAnchor constraintLessThanOrEqualToAnchor:self.sidebarDrag.trailingAnchor constant:-8.0],
+  [self.sidebarSpacePill.topAnchor constraintEqualToAnchor:self.sidebarDrag.topAnchor constant:12.0],
+  [self.sidebarSpacePill.heightAnchor constraintEqualToConstant:24.0]
  ]];
  self.sidebarSearchWrap=[[NSView alloc] initWithFrame:NSZeroRect];
  self.sidebarSearchWrap.translatesAutoresizingMaskIntoConstraints=NO;
@@ -7444,6 +8839,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   [self.toolbarGraniteView.bottomAnchor constraintEqualToAnchor:self.toolbar.bottomAnchor]
  ]];
  [self.toolbar addSubview:self.navCluster];
+ [self.toolbar addSubview:self.chatPanelButton];
  [self.toolbar addSubview:self.downloadButton];
  [self.toolbar addSubview:self.shieldsButton];
  [self.toolbar addSubview:self.bookmarkButton];
@@ -7467,13 +8863,15 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.loadBarWidth=[self.loadBar.widthAnchor constraintEqualToConstant:0];
  self.navLeadingTitle=[self.navCluster.leadingAnchor constraintEqualToAnchor:self.toolbar.leadingAnchor constant:16];
  self.navCenterTitle=[self.navCluster.centerYAnchor constraintEqualToAnchor:self.toolbar.centerYAnchor constant:1];
- self.downloadTrailingTitle=[self.downloadButton.trailingAnchor constraintEqualToAnchor:self.toolbar.trailingAnchor constant:-14];
+ self.downloadTrailingTitle=[self.downloadButton.trailingAnchor constraintEqualToAnchor:self.chatPanelButton.leadingAnchor constant:-8];
  self.downloadCenterTitle=[self.downloadButton.centerYAnchor constraintEqualToAnchor:self.toolbar.centerYAnchor constant:1];
  self.shieldsTrailingTitle=[self.shieldsButton.trailingAnchor constraintEqualToAnchor:self.downloadButton.leadingAnchor constant:-8];
- self.shieldsTrailingNoDownload=[self.shieldsButton.trailingAnchor constraintEqualToAnchor:self.toolbar.trailingAnchor constant:-14];
+ self.shieldsTrailingNoDownload=[self.shieldsButton.trailingAnchor constraintEqualToAnchor:self.chatPanelButton.leadingAnchor constant:-8];
  self.shieldsCenterTitle=[self.shieldsButton.centerYAnchor constraintEqualToAnchor:self.toolbar.centerYAnchor constant:1];
  [NSLayoutConstraint activateConstraints:@[
   self.navLeadingTitle, self.navCenterTitle,
+  [self.chatPanelButton.trailingAnchor constraintEqualToAnchor:self.toolbar.trailingAnchor constant:-14],
+  [self.chatPanelButton.centerYAnchor constraintEqualToAnchor:self.toolbar.centerYAnchor constant:1],
   self.downloadTrailingTitle, self.downloadCenterTitle,
   self.shieldsTrailingTitle, self.shieldsCenterTitle,
   [self.bookmarkButton.trailingAnchor constraintEqualToAnchor:self.shieldsButton.leadingAnchor constant:-8],
@@ -7729,17 +9127,39 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   [alert beginSheetModalForWindow:self.window completionHandler:nil];
  }
 
- // Two-finger horizontal swipe across sidebar switches spaces (Ardia pager cooldown)
- self.spaceSwipeMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent*(NSEvent *event) {
-  if(!weakSelf.verticalTabs || weakSelf.tabsCollapsed || weakSelf.quitting) return event;
-  if(event.window != weakSelf.window) return event;
-  NSPoint pt = [weakSelf.sidebar convertPoint:event.locationInWindow fromView:nil];
-  if(!NSPointInRect(pt, weakSelf.sidebar.bounds)) return event;
-  if(fabs(event.scrollingDeltaX) > fabs(event.scrollingDeltaY) * 1.35 && fabs(event.scrollingDeltaX) > 2.0) {
-   [weakSelf handleSidebarHorizontalScroll:event];
-   return nil;
+ // Horizontal trackpad swipe (two-finger scroll or three-finger swipe) across the sidebar
+ // (or horizontal tab bar) switches Spaces with live finger tracking and momentum absorption.
+ self.spaceSwipeMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskScrollWheel | NSEventMaskSwipe) handler:^NSEvent*(NSEvent *event) {
+  SlateDelegate* s = weakSelf;
+  if(!s || s.quitting || !s.spacesManager || s.spacesManager.spaces.count < 2) return event;
+  if(!s.window || !s.window.isVisible) return event;
+  NSWindow* evWin = event.window;
+  if(evWin && evWin != s.window) return event;
+  const NSPoint winPt = evWin ? event.locationInWindow : [s.window mouseLocationOutsideOfEventStream];
+  BOOL insideTarget = NO;
+  if([s sidebarRevealed] && s.sidebar) {
+   NSPoint pt = [s.sidebar convertPoint:winPt fromView:nil];
+   insideTarget = NSPointInRect(pt, s.sidebar.bounds);
+  } else if(!s.verticalTabs && [s stripRevealed] && s.titlebar) {
+   NSPoint pt = [s.titlebar convertPoint:winPt fromView:nil];
+   insideTarget = NSPointInRect(pt, s.titlebar.bounds);
   }
-  return event;
+  if(event.type == NSEventTypeSwipe) {
+   if(!insideTarget) return event;
+   if(event.deltaX < 0) {
+    NSInteger cur = [s.spacesManager indexOfSpace:s.spacesManager.currentSpaceId];
+    if(cur != NSNotFound && cur + 1 < (NSInteger)s.spacesManager.spaces.count) {
+     [s switchSpaceToId:s.spacesManager.spaces[cur + 1].identifier];
+    }
+    return nil;
+   } else if(event.deltaX > 0) {
+    [s switchPreviousSpace];
+    return nil;
+   }
+   return event;
+  }
+  if(!insideTarget && s.spaceSwipeState != 2 && !s.spaceSwipeOwnMomentum) return event;
+  return [s handleSidebarScrollEvent:event];
  }];
 }
 - (void)updateOmniboxPreferredWidth {
@@ -7792,7 +9212,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  const BOOL showStrip=[self stripRevealed];
  const BOOL collapsedOverlay=(self.verticalTabs && self.tabsCollapsed);
  const CGFloat width=[self sidebarLayoutWidth];
- ++self.chromeLayoutGen;
+ const NSUInteger gen = ++self.chromeLayoutGen;
  const BOOL runAnim = animate && !ArdiaReduceMotion();
  self.chromeAnimating=runAnim;
  [CATransaction begin];
@@ -7829,8 +9249,21 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   self.plateLeading.constant = inset;
   self.plateLeading.active = YES;
  }
- self.plateTrailing.constant = -inset;
+ const CGFloat chatGap = 8.0;
+ const CGFloat maxChatW = MAX(320.0, floor(NSWidth(self.window.contentView.bounds) * 0.45));
+ const CGFloat effectiveChatW = MIN(MAX(self.chatPanelWidth, 320.0), MIN(620.0, maxChatW));
+ if(!self.chatPanelAnimating) {
+  self.plateTrailing.constant = self.chatPanelOpen ? -(inset + effectiveChatW + chatGap) : -inset;
+ }
  self.plateBottom.constant = -inset;
+ if(self.chatPanel) {
+  self.chatPanelWidthConstraint.constant = effectiveChatW;
+  if(!self.chatPanelAnimating) {
+   self.chatPanelTrailingConstraint.constant = self.chatPanelOpen ? -inset : (effectiveChatW + inset + 12.0);
+  }
+  self.chatPanel.plateCornerRadius = isFs ? 8.0 : kPlateRadius;
+  [self.chatPanel updateChromeAppearance];
+ }
  if(showStrip) {
   self.addWidth.constant=26;
   self.addButton.alphaValue=0.72;
@@ -7890,34 +9323,38 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self updateSidebarSpacePill];
  if(width>0 && self.tabList) [self.tabList reloadData];
  if(animate) {
+  __weak SlateDelegate* weakLayoutSelf = self;
   [CATransaction setCompletionBlock:^{
-   self.chromeAnimating = NO;
-   [self.window.contentView layoutSubtreeIfNeeded];
-   [self.content layoutSubtreeIfNeeded];
-   [self syncTabListColumnWidth];
-   [self updateSidebarSearchChrome];
-   [self updateSidebarSpacePill];
-   if([self sidebarLayoutWidth] > 0 && self.tabList) [self.tabList reloadData];
-   if(self.homePlateGradientLayer && !self.homePlateGradientLayer.hidden) {
-    self.homePlateGradientLayer.frame = self.stage.bounds;
+   SlateDelegate* s = weakLayoutSelf;
+   if(!s || s.quitting || s.chromeLayoutGen != gen) return;
+   s.chromeAnimating = NO;
+   [s.window.contentView layoutSubtreeIfNeeded];
+   [s.content layoutSubtreeIfNeeded];
+   [s syncTabListColumnWidth];
+   [s updateSidebarSearchChrome];
+   [s updateSidebarSpacePill];
+   if([s sidebarLayoutWidth] > 0 && s.tabList) [s.tabList reloadData];
+   if(s.homePlateGradientLayer && !s.homePlateGradientLayer.hidden) {
+    s.homePlateGradientLayer.frame = s.stage.bounds;
    }
-   if(self.homeView && !self.homeView.hidden && self.homeBoard) {
-    NSSize clip = self.homeView.bounds.size;
+   if(s.homeView && !s.homeView.hidden && s.homeBoard) {
+    NSSize clip = s.homeView.bounds.size;
     if(clip.width > 8) {
-     NSRect frame = self.homeBoard.frame;
+     NSRect frame = s.homeBoard.frame;
      frame.origin = NSZeroPoint;
      frame.size.width = clip.width;
      frame.size.height = MAX(clip.height, NSHeight(frame));
-     self.homeBoard.frame = frame;
-     [self.homeBoard setNeedsLayout:YES];
-     [self.homeBoard layoutSubtreeIfNeeded];
-     [self.homeBoard setNeedsDisplay:YES];
+     s.homeBoard.frame = frame;
+     [s.homeBoard setNeedsLayout:YES];
+     [s.homeBoard layoutSubtreeIfNeeded];
+     [s.homeBoard setNeedsDisplay:YES];
     }
    }
-   [self syncPageGeometry];
+   [s syncPageGeometry];
   }];
  } else {
   self.chromeAnimating = NO;
+  [self syncPageGeometry];
  }
  [self notifyBrowserGeometry];
  [CATransaction commit];
@@ -8015,13 +9452,19 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 - (void)syncSidebarPeekMonitors {
  const BOOL needed = (self.verticalTabs && self.tabsCollapsed && !self.quitting);
+ // Only keep the global mouse-move monitor installed while Slate is active (or sidebar is peeking)
+ // so moving the pointer in other apps never wakes Slate or blocks macOS App Nap.
+ const BOOL needGlobal = needed && (NSApp.isActive || self.sidebarPeeking);
+ if(!needGlobal && self.mouseMovedMonitor) {
+  [NSEvent removeMonitor:self.mouseMovedMonitor];
+  self.mouseMovedMonitor=nil;
+ }
  if(!needed) {
-  if(self.mouseMovedMonitor) { [NSEvent removeMonitor:self.mouseMovedMonitor]; self.mouseMovedMonitor=nil; }
   if(self.localMouseMovedMonitor) { [NSEvent removeMonitor:self.localMouseMovedMonitor]; self.localMouseMovedMonitor=nil; }
   return;
  }
  __weak SlateDelegate* weakSelf=self;
- if(!self.mouseMovedMonitor) {
+ if(needGlobal && !self.mouseMovedMonitor) {
   self.mouseMovedMonitor=[NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^(NSEvent *event) {
    [weakSelf checkSidebarPeek];
   }];
@@ -8176,7 +9619,10 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  if(self.window.appearance!=targetAppearance) {
   self.window.appearance=targetAppearance;
  }
- NSColor* fill=isIncog ? ColorSRGB(0.115,0.100,0.175) : ChromeAccent(self.accentId, self.accentHex, isDark);
+ NSString* effAccentId = [self effectiveAccentId];
+ NSString* effAccentHex = [self effectiveAccentHex];
+ NSString* effAccentHex2 = [self effectiveAccentHex2];
+ NSColor* fill=isIncog ? ColorSRGB(0.115,0.100,0.175) : ChromeAccent(effAccentId, effAccentHex, isDark);
  NSColor* plate=isIncog ? ColorSRGB(0.088,0.078,0.138) : (isDark ? ColorSRGB(0.11,0.11,0.12) : ColorSRGB(0.97,0.96,0.95));
  NSColor* bar=plate;
  const BOOL home=tab && tab->url=="about:blank";
@@ -8207,8 +9653,8 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.accentMuted = ColorIsDark(fill) ? [NSColor colorWithCalibratedWhite:0.96 alpha:0.60] : [NSColor colorWithCalibratedWhite:0.11 alpha:0.58];
  const BOOL barChanged=!ColorsEqual(self.barColor, bar);
  static NSString* lastHex2 = @"";
- const BOOL hex2Changed = ![self.accentHex2 isEqualToString:lastHex2];
- lastHex2 = [self.accentHex2 copy];
+ const BOOL hex2Changed = ![effAccentHex2 isEqualToString:lastHex2];
+ lastHex2 = [effAccentHex2 copy];
  static BOOL lastHome = NO;
  const BOOL homeChanged = (home != lastHome);
  lastHome = home;
@@ -8225,7 +9671,12 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  static BOOL lastDark = NO;
  const BOOL darkChanged = (isDark != lastDark);
  lastDark = isDark;
- const BOOL fillChanged=!self.window.backgroundColor || !ColorsEqual(self.window.backgroundColor, fill) || hex2Changed || homeChanged || incogChanged || stripChanged || fsChanged || darkChanged;
+ NSView* rootCheck = self.window.contentView;
+ const BOOL wantsGradient = (!home && effAccentHex2.length > 0 && ![effAccentHex2 isEqualToString:effAccentHex]);
+ const BOOL rootLayerDrifted = wantsGradient
+  ? (!self.chromeGradientLayer || self.chromeGradientLayer.hidden || self.chromeGradientLayer.superlayer != rootCheck.layer || rootCheck.layer.sublayers.firstObject != self.chromeGradientLayer)
+  : (!rootCheck.layer.backgroundColor || !CGColorEqualToColor(rootCheck.layer.backgroundColor, fill.CGColor));
+ const BOOL fillChanged=!self.window.backgroundColor || !ColorsEqual(self.window.backgroundColor, fill) || hex2Changed || homeChanged || incogChanged || stripChanged || fsChanged || darkChanged || rootLayerDrifted;
  self.barColor=bar;
  if(self.graniteIntensity<=0.005 || home) {
   self.graniteView.hidden=YES;
@@ -8288,13 +9739,16 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   } else {
    if(self.homePlateGradientLayer) self.homePlateGradientLayer.hidden = YES;
    // Both tab layouts use the same inset browser plate and page-colored chrome.
-   NSColor* rawFill2 = (self.accentHex2.length > 0) ? ColorFromHex(self.accentHex2) : nil;
+   NSColor* rawFill2 = (effAccentHex2.length > 0) ? ColorFromHex(effAccentHex2) : nil;
    NSColor* fill2 = rawFill2 ? AdaptedCustomAccent(rawFill2, isDark) : fill;
-   if(self.accentHex2.length > 0 && ![self.accentHex2 isEqualToString:self.accentHex]) {
+   if(effAccentHex2.length > 0 && ![effAccentHex2 isEqualToString:effAccentHex]) {
     if(!self.chromeGradientLayer) {
      self.chromeGradientLayer = [CAGradientLayer layer];
      self.chromeGradientLayer.startPoint = CGPointMake(0.0, 0.0);
      self.chromeGradientLayer.endPoint = CGPointMake(1.0, 1.0);
+     [root.layer insertSublayer:self.chromeGradientLayer atIndex:0];
+    } else if(self.chromeGradientLayer.superlayer != root.layer || root.layer.sublayers.firstObject != self.chromeGradientLayer) {
+     [self.chromeGradientLayer removeFromSuperlayer];
      [root.layer insertSublayer:self.chromeGradientLayer atIndex:0];
     }
     [CATransaction begin];
@@ -8421,6 +9875,23 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.extensionsButton.contentTintColor=ink;
  self.shieldsButton.contentTintColor=ink;
  self.bookmarkButton.contentTintColor=ink;
+ if(self.chatPanelButton) {
+  if(@available(macOS 11.0, *)) {
+   NSImageSymbolConfiguration* cfg=[NSImageSymbolConfiguration configurationWithPointSize:13.0 weight:NSFontWeightRegular];
+   NSString* sym = self.chatPanelOpen ? @"bubble.left.fill" : @"bubble.left";
+   self.chatPanelButton.image = [[NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Assistant"] imageWithSymbolConfiguration:cfg];
+  }
+  NSColor* chatTint = self.chatPanelOpen
+   ? ([SlateSpacesManager swatchColorForAccentId:[self effectiveAccentId] hex:[self effectiveAccentHex]] ?: NSColor.controlAccentColor)
+   : ink;
+  self.chatPanelButton.contentTintColor = chatTint;
+ }
+ if(self.chatPanel) {
+  self.chatPanel.barColor = self.barColor;
+  self.chatPanel.spaceSurfaceColor = self.window.backgroundColor;
+  self.chatPanel.chromeAccentColor = [SlateSpacesManager swatchColorForAccentId:[self effectiveAccentId] hex:[self effectiveAccentHex]];
+  [self.chatPanel updateChromeAppearance];
+ }
  self.downloadButton.barInk=ink;
  self.downloadButton.barMuted=muted;
  self.downloadButton.accentInk=self.accentInk;
@@ -8462,8 +9933,8 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
    plus.size=NSMakeSize(rail?14:12, rail?14:12);
   }
   self.sidebarAdd.image=plus;
-  self.tabList.rowHeight=rail ? kRailRow : 28;
-  self.tabList.intercellSpacing=NSMakeSize(0,2);
+  self.tabList.rowHeight=rail ? kRailRow : kArdiaRowPitch;
+  self.tabList.intercellSpacing=NSZeroSize;
   self.sideRowsGen++;
  }
  self.sidebarAdd.layer.backgroundColor=rail ? [sideInk colorWithAlphaComponent:0.10].CGColor : nil;
@@ -8643,8 +10114,9 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   safeHeight=MAX(kSidebarHeaderHeight,safeHeight);
   if(fabs(self.sidebarHeaderHeight.constant-safeHeight)>0.5) self.sidebarHeaderHeight.constant=safeHeight;
  }
- if(self.sidebarSpacePillLeading && self.verticalTabs && ![self sidebarIconRail] && !SlateLightsAreOutsideWindow(self.window) && rightEdge > 0) {
-  const CGFloat pillLead = MAX(90.0, ceil(rightEdge) + 14.0);
+ if(self.sidebarSpacePillLeading && self.verticalTabs && ![self sidebarIconRail]) {
+  const BOOL lightsInHeader = !SlateLightsAreOutsideWindow(self.window) && rightEdge > 0;
+  const CGFloat pillLead = lightsInHeader ? MAX(74.0, ceil(rightEdge) + 8.0) : 10.0;
   if(fabs(self.sidebarSpacePillLeading.constant - pillLead) > 0.5) self.sidebarSpacePillLeading.constant = pillLead;
  }
 }
@@ -8717,11 +10189,46 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self applyTabStyle];
  [self persistUiPrefs];
 }
+- (NSString*)effectiveAccentId {
+ if(self.spacesManager && !self.spacesManager.spacesFollowAppearance) {
+  SlateSpace* cur = self.spacesManager.currentSpace;
+  if(cur && cur.accentId.length) return cur.accentId;
+ }
+ return self.accentId ?: @"slate";
+}
+- (NSString*)effectiveAccentHex {
+ if(self.spacesManager && !self.spacesManager.spacesFollowAppearance) {
+  SlateSpace* cur = self.spacesManager.currentSpace;
+  if(cur && cur.accentId.length) {
+   return [cur.accentId isEqualToString:@"custom"] ? (cur.accentHex ?: @"") : @"";
+  }
+ }
+ return self.accentHex ?: @"";
+}
+- (NSString*)effectiveAccentHex2 {
+ if(self.spacesManager && !self.spacesManager.spacesFollowAppearance) {
+  SlateSpace* cur = self.spacesManager.currentSpace;
+  if(cur && cur.accentId.length) {
+   return [cur.accentId isEqualToString:@"custom"] ? (cur.accentHex2 ?: @"") : @"";
+  }
+ }
+ return self.accentHex2 ?: @"";
+}
+- (void)syncCurrentSpaceAccentFromGlobal {
+ if(!self.spacesManager || self.spacesManager.spacesFollowAppearance) return;
+ SlateSpace* cur = self.spacesManager.currentSpace;
+ if(!cur) return;
+ [self.spacesManager setSpaceAccent:cur.identifier
+                           accentId:self.accentId ?: @"slate"
+                                hex:self.accentHex ?: @""
+                               hex2:self.accentHex2 ?: @""];
+}
 - (void)setAccent:(id)sender {
  NSString* ident=[sender isKindOfClass:NSMenuItem.class] ? ((NSMenuItem*)sender).representedObject : nil;
  if(![ident isKindOfClass:NSString.class] || !ident.length) return;
  self.accentId=ident;
- if(![ident isEqualToString:@"custom"]) self.accentHex=@"";
+ if(![ident isEqualToString:@"custom"]) { self.accentHex=@""; self.accentHex2=@""; }
+ [self syncCurrentSpaceAccentFromGlobal];
  [self persistUiPrefs];
  [self applyPlateChrome];
  [self rebuildAccentMenu];
@@ -8730,8 +10237,12 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [[SlateSettingsPanel sharedPanel] showForSlateDelegate:self selectedPage:@"appearance"];
 }
 - (void)customAccentChanged:(NSColorPanel*)panel {
+ if(!panel || !panel.isVisible) return;
+ if(!panel.isKeyWindow && [NSApp.keyWindow.firstResponder isKindOfClass:NSTextView.class]) return;
  self.accentId=@"custom";
  self.accentHex=HexFromColor(panel.color);
+ self.accentHex2=@"";
+ [self syncCurrentSpaceAccentFromGlobal];
  [self persistUiPrefs];
  [self applyPlateChrome];
  [self rebuildAccentMenu];
@@ -8741,11 +10252,13 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  if(!self.accentMenu) return;
  const BOOL dark=[[self.window.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua,NSAppearanceNameAqua]]
   isEqualToString:NSAppearanceNameDarkAqua];
+ NSString* activeAccent = [self effectiveAccentId];
+ NSString* activeHex = [self effectiveAccentHex];
  for(NSMenuItem* item in self.accentMenu.itemArray) {
   NSString* ident=item.representedObject;
   if(![ident isKindOfClass:NSString.class]) continue;
-  item.state=[ident isEqualToString:self.accentId] ? NSControlStateValueOn : NSControlStateValueOff;
-  NSString* hex=[ident isEqualToString:@"custom"] ? self.accentHex : @"";
+  item.state=[ident isEqualToString:activeAccent] ? NSControlStateValueOn : NSControlStateValueOff;
+  NSString* hex=[ident isEqualToString:@"custom"] ? activeHex : @"";
   item.image=AccentSwatch(ChromeAccent(ident, hex, dark));
  }
 }
@@ -8778,6 +10291,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self refresh];
 }
 - (void)closeTabWithId:(TabId)identifier {
+ if(self.peekStage && self.peekStage.isActive && self.peekStage.sourceTabId == identifier) [self dismissPeekIfActive];
  if(!self.quitting && identifier) [self beginClose:identifier reason:slate::CloseReason::Remove];
 }
 
@@ -8884,6 +10398,51 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   NSMenuItem* exit=[menu addItemWithTitle:@"Exit Split View" action:@selector(exitSplitView:) keyEquivalent:@""];
   exit.target=self; exit.representedObject=@(identifier);
  }
+ if(tab && !tab->pinned) {
+  [menu addItem:[NSMenuItem separatorItem]];
+  const BOOL dark = [self isDarkAppearance];
+  if(!tab->group_id.empty()) {
+   NSMenuItem* removeGrp = [menu addItemWithTitle:@"Remove from Group" action:@selector(removeTabFromGroupMenuItem:) keyEquivalent:@""];
+   removeGrp.target = self;
+   removeGrp.representedObject = @(identifier);
+   if(@available(macOS 11.0, *)) removeGrp.image = SlateCachedSymbol(@"folder.badge.minus", nil, 12.0, NSFontWeightMedium);
+  } else {
+   NSMenuItem* newGrp = [menu addItemWithTitle:@"Add to New Group" action:@selector(newGroupWithTabMenuItem:) keyEquivalent:@""];
+   newGrp.target = self;
+   newGrp.representedObject = @(identifier);
+   if(@available(macOS 11.0, *)) newGrp.image = SlateCachedSymbol(@"folder.badge.plus", nil, 12.0, NSFontWeightMedium);
+  }
+  if(!model.groups().empty()) {
+   NSMenu* moveSub = [[NSMenu alloc] initWithTitle:@"Move to Group"];
+   for(const auto& g : model.groups()) {
+    NSMenuItem* gItem = [moveSub addItemWithTitle:Text(g.title) action:@selector(moveTabToGroupMenuItem:) keyEquivalent:@""];
+    gItem.target = self;
+    gItem.representedObject = @{@"tab": @(identifier), @"group": Text(g.id)};
+    gItem.image = SlateGroupSwatchImage(g.color, dark);
+    gItem.state = (tab->group_id == g.id) ? NSControlStateValueOn : NSControlStateValueOff;
+   }
+   NSMenuItem* moveGrp = [menu addItemWithTitle:@"Move to Group" action:nil keyEquivalent:@""];
+   if(@available(macOS 11.0, *)) moveGrp.image = SlateCachedSymbol(@"folder", nil, 12.0, NSFontWeightMedium);
+   moveGrp.submenu = moveSub;
+  }
+ }
+ if(self.spacesManager.spaces.count >= 2 && tab && !tab->incognito) {
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenu* moveSub = [[NSMenu alloc] initWithTitle:@"Move Tab to Space"];
+  NSString* curSpaceId = self.spacesManager.currentSpaceId;
+  for(SlateSpace* sp in self.spacesManager.spaces) {
+   if([sp.identifier isEqualToString:curSpaceId]) continue;
+   NSMenuItem* sItem = [moveSub addItemWithTitle:sp.name ?: @"Space" action:@selector(moveTabToSpaceMenuItem:) keyEquivalent:@""];
+   sItem.target = self;
+   sItem.representedObject = @{@"tab": @(identifier), @"space": sp.identifier};
+   if(@available(macOS 11.0, *)) {
+    NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium];
+    sItem.image = [[NSImage imageWithSystemSymbolName:sp.symbol accessibilityDescription:sp.name] imageWithSymbolConfiguration:cfg];
+   }
+  }
+  NSMenuItem* moveItem = [menu addItemWithTitle:@"Move Tab to Space" action:nil keyEquivalent:@""];
+  moveItem.submenu = moveSub;
+ }
  [menu addItem:[NSMenuItem separatorItem]];
  NSMenuItem* newTabItem = [menu addItemWithTitle:@"New Tab" action:@selector(newTab:) keyEquivalent:@"t"];
  newTabItem.target = self;
@@ -8899,9 +10458,121 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  close.target = self; close.representedObject = @(identifier);
  return menu;
 }
-// Slate note: A Space switch parks metadata and closes outgoing engines. It does not preserve running
-// documents across Spaces.
+// Slate note: A Space switch parks tab and group metadata and closes outgoing engines.
+- (NSMutableArray<NSDictionary*>*)serializedCurrentSpaceTabs {
+ NSMutableArray<NSDictionary*>* parked = [NSMutableArray array];
+ for(const auto& t : model.tabs()) {
+  if(t.incognito) continue;
+  NSMutableDictionary* d = [NSMutableDictionary dictionary];
+  d[@"id"] = @(t.id);
+  d[@"url"] = Text(t.url);
+  d[@"title"] = Text(t.title);
+  d[@"pinned"] = @(t.pinned);
+  d[@"protected"] = @(t.protected_content);
+  d[@"selected"] = @(t.selected);
+  d[@"zoom"] = @(t.zoom_percent);
+  if(!t.group_id.empty()) d[@"group"] = Text(t.group_id);
+  [parked addObject:d];
+ }
+ return parked;
+}
+- (NSMutableArray<NSDictionary*>*)serializedCurrentSpaceGroups {
+ NSMutableArray<NSDictionary*>* groups = [NSMutableArray array];
+ for(const auto& g : model.groups()) {
+  NSMutableDictionary* d = [@{
+   @"id": Text(g.id),
+   @"title": Text(g.title),
+   @"collapsed": @(g.collapsed)
+  } mutableCopy];
+  if(!g.color.empty()) d[@"color"] = Text(g.color);
+  [groups addObject:d];
+ }
+ return groups;
+}
+- (void)syncDownloadsDirectoryForCurrentSpace {
+ SlateSpace* curSpace = self.spacesManager.currentSpace;
+ if(curSpace && curSpace.downloads.length) {
+  [SlateDownloadManager sharedManager].downloadsDirectory = curSpace.downloads;
+ } else {
+  NSString* envDown = NSProcessInfo.processInfo.environment[@"SLATE_DOWNLOADS_DIR"];
+  if(envDown.length && envDown.isAbsolutePath) {
+   [SlateDownloadManager sharedManager].downloadsDirectory = envDown;
+  } else {
+   [SlateDownloadManager sharedManager].downloadsDirectory = NSSearchPathForDirectoriesInDomains(NSDownloadsDirectory, NSUserDomainMask, YES).firstObject;
+  }
+ }
+}
+- (void)refreshSpacesUI {
+ [self syncDownloadsDirectoryForCurrentSpace];
+ [self.sidebarFoot updateDoors];
+ [self rebuildSpacesMenu];
+ [self updateSpaceBadge];
+ [self updateSidebarSpacePill];
+ [self applyPlateChrome];
+ [self rebuildAccentMenu];
+}
+- (void)moveTabToSpaceMenuItem:(NSMenuItem*)sender {
+ if(![sender isKindOfClass:NSMenuItem.class]) return;
+ NSDictionary* info = [sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+ if(!info) return;
+ TabId tid = (TabId)[info[@"tab"] unsignedLongLongValue];
+ NSString* targetSpaceId = info[@"space"];
+ if(tid && targetSpaceId.length) [self moveTab:tid toSpaceId:targetSpaceId];
+}
+- (void)moveTab:(TabId)tabId toSpaceId:(NSString*)targetSpaceId {
+ if(!self.spacesManager || !targetSpaceId.length) return;
+ if([targetSpaceId isEqualToString:self.spacesManager.currentSpaceId]) return;
+ if(![self.spacesManager spaceForIdentifier:targetSpaceId]) return;
+ const auto* tab = model.find(tabId);
+ if(!tab || tab->incognito || model.closing(tabId)) return;
+
+ // Append a parked record into the destination Space.
+ NSMutableArray<NSDictionary*>* destTabs = self.spacesManager.parkedTabs[targetSpaceId];
+ if(![destTabs isKindOfClass:NSMutableArray.class]) {
+  destTabs = destTabs ? [destTabs mutableCopy] : [NSMutableArray array];
+  self.spacesManager.parkedTabs[targetSpaceId] = destTabs;
+ }
+ NSDictionary* record = @{
+  @"url": Text(tab->url),
+  @"title": Text(tab->title),
+  @"pinned": @(tab->pinned),
+  @"protected": @(tab->protected_content),
+  @"selected": @(destTabs.count == 0),
+  @"zoom": @(tab->zoom_percent)
+ };
+ [destTabs addObject:record];
+ [self.spacesManager saveSpaces];
+
+ // Remove the tab cleanly from the current Space without adding to recently closed.
+ if(workspace.member(tabId)) {
+  workspace.remove(tabId);
+  self.displayedSplitLeft = 0;
+  self.displayedSplitRight = 0;
+  self.displayedSplitSignature = @"";
+ }
+ const BOOL wasSelected = (model.selected() == tabId);
+ auto rt = runtimes.find(tabId);
+ if(rt != runtimes.end()) {
+  if(rt->second.engine) rt->second.engine->close();
+  [rt->second.host removeFromSuperview];
+  runtimes.erase(rt);
+ }
+ [self.tabIcons removeObjectForKey:@(tabId)];
+ if(model.begin_close(tabId, slate::CloseReason::Remove)) {
+  model.closed(tabId);
+ }
+ if(model.tabs().empty()) {
+  TabId fresh = model.add("about:blank");
+  model.select(fresh);
+ } else if(wasSelected || !model.find(model.selected())) {
+  model.select(model.tabs().front().id);
+ }
+ [self activateTab:model.selected()];
+ [self refresh];
+ [self scheduleSave];
+}
 - (void)switchSpaceToId:(NSString*)newSpaceId {
+ [self dismissPeekIfActive];
  [self stopSplitDragTracking]; [self hideSplitDrag];
  [self clearSidebarSearchAndFocusPage:NO];
  [self.tabSwitcher cancel];
@@ -8920,7 +10591,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  const NSInteger newIdx = [self.spacesManager indexOfSpace:newSpaceId];
  const CGFloat slideDir = (oldIdx != NSNotFound && newIdx != NSNotFound && newIdx < oldIdx) ? -1.0 : 1.0;
 
- // Capture outgoing sidebar content snapshot for Ardia ProfilePager spring slide (0.27s, damping 0.9)
+ // Capture outgoing sidebar content snapshot for horizontal spring slide transition.
  NSImage* outgoingPinnedImg = nil;
  NSImage* outgoingScrollImg = nil;
  NSRect outgoingPinnedRect = NSZeroRect;
@@ -8937,7 +10608,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   }
  }
 
- // Step 1: In outgoing space, pause media and park tabs
+ // Step 1: Pause media and park outgoing Space tabs & tab groups.
  for(auto& [identifier, item] : runtimes) {
   if(item.engine) {
    item.engine->execute_script("document.querySelectorAll('video, audio').forEach(function(el){ el.pause(); });");
@@ -8947,23 +10618,10 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   if(item.host) item.host.hidden = YES;
  }
 
- NSMutableArray* parked = [NSMutableArray array];
- for(const auto& t : model.tabs()) {
-  if(t.incognito) continue;
-  NSMutableDictionary* d = [NSMutableDictionary dictionary];
-  d[@"id"] = @(t.id);
-  d[@"url"] = Text(t.url);
-  d[@"title"] = Text(t.title);
-  d[@"pinned"] = @(t.pinned);
-  d[@"protected"] = @(t.protected_content);
-  d[@"selected"] = @(t.selected);
-  d[@"zoom"] = @(t.zoom_percent);
-  if(!t.group_id.empty()) d[@"group"] = Text(t.group_id);
-  [parked addObject:d];
- }
- self.spacesManager.parkedTabs[oldSpaceId] = parked;
+ self.spacesManager.parkedTabs[oldSpaceId] = [self serializedCurrentSpaceTabs];
+ self.spacesManager.parkedGroups[oldSpaceId] = [self serializedCurrentSpaceGroups];
 
- // Close runtimes from outgoing space
+ // Close runtimes from outgoing space.
  for(auto& [identifier, item] : runtimes) {
   if(item.engine) item.engine->close();
   [item.host removeFromSuperview];
@@ -8971,13 +10629,31 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  runtimes.clear();
  [self.tabIcons removeAllObjects];
 
- // Step 2: Set current space ID
+ // Step 2: Set current space ID and persist.
  [self rememberOmniboxDraft]; self.omniboxDraftTab=0;
  self.spacesManager.currentSpaceId = newSpaceId;
  [self.spacesManager saveSpaces];
 
- // Step 3: Load incoming space tabs into model
+ // Step 3: Restore incoming Space tab groups first, then tabs.
  model = slate::TabModel();
+ std::map<std::string, std::string> groupIdMap;
+ NSArray* incomingGroups = self.spacesManager.parkedGroups[newSpaceId];
+ if([incomingGroups isKindOfClass:NSArray.class]) {
+  for(NSDictionary* gd in incomingGroups) {
+   if(![gd isKindOfClass:NSDictionary.class]) continue;
+   NSString* oldGid = [gd[@"id"] isKindOfClass:NSString.class] ? gd[@"id"] : @"";
+   NSString* gTitle = [gd[@"title"] isKindOfClass:NSString.class] ? gd[@"title"] : @"Group";
+   NSString* gColor = [gd[@"color"] isKindOfClass:NSString.class] ? gd[@"color"] : @"";
+   const BOOL collapsed = [gd[@"collapsed"] boolValue];
+   try {
+    std::string newGid = model.add_group(gTitle.UTF8String);
+    if(collapsed) model.set_group_collapsed(newGid, true);
+    if(gColor.length) model.set_group_color(newGid, gColor.UTF8String);
+    if(oldGid.length) groupIdMap[oldGid.UTF8String] = newGid;
+   } catch(...) {}
+  }
+ }
+
  NSArray* incoming = self.spacesManager.parkedTabs[newSpaceId];
  TabId selectedId = 0;
  if(incoming && incoming.count > 0) {
@@ -8989,7 +10665,13 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
    if([d[@"pinned"] boolValue]) model.pin(tid, true);
    if([d[@"protected"] boolValue]) model.protect(tid, true);
    if([d[@"zoom"] isKindOfClass:NSNumber.class]) model.set_zoom(tid,[d[@"zoom"] intValue]);
-   if(d[@"group"]) model.set_tab_group(tid, [d[@"group"] UTF8String]);
+   if([d[@"group"] isKindOfClass:NSString.class]) {
+    std::string oldGid = [d[@"group"] UTF8String];
+    auto mapped = groupIdMap.find(oldGid);
+    if(mapped != groupIdMap.end()) {
+     model.set_tab_group(tid, mapped->second);
+    }
+   }
    if([d[@"selected"] boolValue]) selectedId = tid;
   }
   if(!selectedId && !model.tabs().empty()) selectedId = model.tabs().front().id;
@@ -9003,40 +10685,32 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.displayedSplitLeft=0;
  self.displayedSplitRight=0;
 
- // Step 4: Update custom downloads directory for new space
- SlateSpace* curSpace = self.spacesManager.currentSpace;
- if(curSpace && curSpace.downloads.length) {
-  [SlateDownloadManager sharedManager].downloadsDirectory = curSpace.downloads;
- } else {
-  NSString* envDown = NSProcessInfo.processInfo.environment[@"SLATE_DOWNLOADS_DIR"];
-  if(envDown.length && envDown.isAbsolutePath) {
-   [SlateDownloadManager sharedManager].downloadsDirectory = envDown;
-  } else {
-   [SlateDownloadManager sharedManager].downloadsDirectory = NSSearchPathForDirectoriesInDomains(NSDownloadsDirectory, NSUserDomainMask, YES).firstObject;
-  }
+ // Step 4 & 5: Sync downloads folder, per-space chrome accent, Space UI, and active tab.
+ [self refreshSpacesUI];
+ if(self.chatPanel) {
+  SlateSpace* curSpace = [self.spacesManager currentSpace];
+  [self.chatPanel syncDataStore:[self.spacesManager dataStoreForSpace:curSpace]];
  }
-
- // Step 5: Update chrome
- [self.sidebarFoot updateDoors];
- [self rebuildSpacesMenu];
- [self updateSpaceBadge];
- [self updateSidebarSpacePill];
  [self activateTab:model.selected()];
  self.suppressNextListMotion = YES;
  [self refresh];
  self.suppressNextListMotion = NO;
  [self scheduleSave];
 
- // Run Ardia ProfilePager horizontal spring transition (SWIPE_PILL_SPRING: response 0.27s, damping 0.9)
+ // Horizontal spring slide transition on sidebar tab lists (continuing seamlessly from live swipe offset).
+ const CGFloat commitOffset = self.spaceSwipeCommitOffset;
+ self.spaceSwipeCommitOffset = 0.0;
  if(animatePager && self.sidebar.layer) {
   const CGFloat sideW = NSWidth(self.sidebar.bounds);
   const CGFloat dx = slideDir * sideW;
   auto animateIncoming = ^(NSView* view) {
    if(!view || !view.layer || view.hidden) return;
-   CASpringAnimation* anim = ArdiaSpringAnimation(@"transform.translation.x", 0.27, 0.9);
-   anim.fromValue = @(dx);
+   [view.layer removeAnimationForKey:@"slateSpaceSnapBack"];
+   view.layer.transform = CATransform3DIdentity;
+   CASpringAnimation* anim = ArdiaSpringAnimation(@"transform.translation.x", 0.25, 0.92);
+   anim.fromValue = @(commitOffset + dx);
    anim.toValue = @(0.0);
-   [view.layer addAnimation:anim forKey:@"ardiaSpaceSlideIn"];
+   [view.layer addAnimation:anim forKey:@"slateSpaceSlideIn"];
   };
   auto animateOutgoing = ^(NSImage* img, NSRect frame) {
    if(!img || NSWidth(frame) < 1 || NSHeight(frame) < 1) return;
@@ -9045,21 +10719,21 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
    ghost.contents = [img layerContentsForContentsScale:self.window.backingScaleFactor ?: 2.0];
    ghost.contentsGravity = kCAGravityResize;
    [self.sidebar.layer addSublayer:ghost];
-   CASpringAnimation* move = ArdiaSpringAnimation(@"transform.translation.x", 0.27, 0.9);
-   move.fromValue = @(0.0);
+   CASpringAnimation* move = ArdiaSpringAnimation(@"transform.translation.x", 0.25, 0.92);
+   move.fromValue = @(commitOffset);
    move.toValue = @(-dx);
    move.fillMode = kCAFillModeForwards;
    move.removedOnCompletion = NO;
    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
    fade.fromValue = @1.0;
    fade.toValue = @0.0;
-   fade.duration = 0.22;
+   fade.duration = 0.20;
    fade.timingFunction = ArdiaCurveCssEaseOut();
    fade.fillMode = kCAFillModeForwards;
    fade.removedOnCompletion = NO;
-   [ghost addAnimation:move forKey:@"ardiaSpaceSlideOut"];
-   [ghost addAnimation:fade forKey:@"ardiaSpaceFadeOut"];
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(380LL * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+   [ghost addAnimation:move forKey:@"slateSpaceSlideOut"];
+   [ghost addAnimation:fade forKey:@"slateSpaceFadeOut"];
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(360LL * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
     [ghost removeFromSuperlayer];
    });
   };
@@ -9069,36 +10743,398 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   animateIncoming(self.sidebarScrollView);
  }
 }
-- (void)handleSidebarHorizontalScroll:(NSEvent*)event {
- if(self.quitting || !self.spacesManager || self.spacesManager.spaces.count < 2) return;
- const NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
- if(event.phase == NSEventPhaseBegan) self.spaceSwipeAccumX = 0;
- if(event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled) {
-  self.spaceSwipeAccumX = 0;
-  return;
+- (void)applySpaceSwipeVisualOffset:(CGFloat)offset {
+ self.spaceSwipeOffset = offset;
+ [CATransaction begin];
+ [CATransaction setDisableActions:YES];
+ CATransform3D xform = (fabs(offset) > 0.01) ? CATransform3DMakeTranslation(offset, 0.0, 0.0) : CATransform3DIdentity;
+ if(self.pinnedGrid && !self.pinnedGrid.hidden) {
+  self.pinnedGrid.wantsLayer = YES;
+  [self.pinnedGrid.layer removeAnimationForKey:@"slateSpaceSnapBack"];
+  [self.pinnedGrid.layer removeAnimationForKey:@"slateSpaceSlideIn"];
+  self.pinnedGrid.layer.transform = xform;
  }
- if(now - self.lastSpaceSwipeAt < 0.25) return; // Ardia WHEEL_COOLDOWN_MS = 250
- self.spaceSwipeAccumX += event.scrollingDeltaX;
- if(fabs(self.spaceSwipeAccumX) >= 36.0) {
-  const BOOL goNext = (self.spaceSwipeAccumX < 0);
-  self.spaceSwipeAccumX = 0;
-  self.lastSpaceSwipeAt = now;
-  if(goNext) {
-   NSInteger cur = [self.spacesManager indexOfSpace:self.spacesManager.currentSpaceId];
-   if(cur != NSNotFound && cur + 1 < (NSInteger)self.spacesManager.spaces.count) {
-    [self switchSpaceToId:self.spacesManager.spaces[cur + 1].identifier];
-   }
-  } else {
-   [self switchPreviousSpace];
+ if(self.sidebarScrollView) {
+  self.sidebarScrollView.wantsLayer = YES;
+  [self.sidebarScrollView.layer removeAnimationForKey:@"slateSpaceSnapBack"];
+  [self.sidebarScrollView.layer removeAnimationForKey:@"slateSpaceSlideIn"];
+  self.sidebarScrollView.layer.transform = xform;
+ }
+ if(self.sidebarSpacePill && !self.sidebarSpacePill.hidden) {
+  self.sidebarSpacePill.wantsLayer = YES;
+  [self.sidebarSpacePill.layer removeAnimationForKey:@"slateSpaceSnapBack"];
+  self.sidebarSpacePill.layer.transform = (fabs(offset) > 0.01)
+   ? CATransform3DMakeTranslation(offset * 0.28, 0.0, 0.0)
+   : CATransform3DIdentity;
+ }
+ if(!self.verticalTabs && self.tabCluster && !self.tabCluster.hidden) {
+  self.tabCluster.wantsLayer = YES;
+  [self.tabCluster.layer removeAnimationForKey:@"slateSpaceSnapBack"];
+  self.tabCluster.layer.transform = xform;
+ }
+ [CATransaction commit];
+}
+- (void)resetSpaceSwipeVisualsAnimated:(BOOL)animated {
+ const CGFloat fromOffset = self.spaceSwipeOffset;
+ self.spaceSwipeState = 0;
+ self.spaceSwipeAccumX = 0.0;
+ self.spaceSwipeAccumY = 0.0;
+ self.spaceSwipeOffset = 0.0;
+ self.spaceSwipeVelocity = 0.0;
+ [CATransaction begin];
+ [CATransaction setDisableActions:YES];
+ if(self.pinnedGrid.layer) self.pinnedGrid.layer.transform = CATransform3DIdentity;
+ if(self.sidebarScrollView.layer) self.sidebarScrollView.layer.transform = CATransform3DIdentity;
+ if(self.sidebarSpacePill.layer) self.sidebarSpacePill.layer.transform = CATransform3DIdentity;
+ if(self.tabCluster.layer) self.tabCluster.layer.transform = CATransform3DIdentity;
+ [CATransaction commit];
+ if(!animated || ArdiaReduceMotion() || fabs(fromOffset) < 0.5) return;
+ auto snapBack = ^(NSView* v, CGFloat startX) {
+  if(!v || !v.layer || v.hidden) return;
+  CASpringAnimation* anim = ArdiaSpringAnimation(@"transform.translation.x", 0.24, 0.90);
+  anim.fromValue = @(startX);
+  anim.toValue = @(0.0);
+  [v.layer addAnimation:anim forKey:@"slateSpaceSnapBack"];
+ };
+ snapBack(self.pinnedGrid, fromOffset);
+ snapBack(self.sidebarScrollView, fromOffset);
+ snapBack(self.sidebarSpacePill, fromOffset * 0.28);
+ if(!self.verticalTabs) snapBack(self.tabCluster, fromOffset);
+}
+- (void)resetSpaceSwipeHistory {
+ _spaceSwipeHistCount = 0;
+ _spaceSwipeDetent = 0;
+}
+- (void)recordSpaceSwipeOffset:(CGFloat)offset atTime:(NSTimeInterval)timestamp {
+ const NSTimeInterval t = (_spaceSwipeHistCount > 0 && timestamp < _spaceSwipeHistTime[_spaceSwipeHistCount - 1])
+  ? _spaceSwipeHistTime[_spaceSwipeHistCount - 1]
+  : timestamp;
+ // Prune samples older than 100 ms.
+ int keep = 0;
+ for(int i = 0; i < _spaceSwipeHistCount; ++i) {
+  if(t - _spaceSwipeHistTime[i] <= 0.10) {
+   _spaceSwipeHistTime[keep] = _spaceSwipeHistTime[i];
+   _spaceSwipeHistOffset[keep] = _spaceSwipeHistOffset[i];
+   ++keep;
   }
  }
+ if(keep >= 24) {
+  memmove(_spaceSwipeHistTime, _spaceSwipeHistTime + 1, sizeof(NSTimeInterval) * 23);
+  memmove(_spaceSwipeHistOffset, _spaceSwipeHistOffset + 1, sizeof(CGFloat) * 23);
+  keep = 23;
+ }
+ _spaceSwipeHistTime[keep] = t;
+ _spaceSwipeHistOffset[keep] = offset;
+ _spaceSwipeHistCount = keep + 1;
+}
+- (CGFloat)spaceSwipeReleaseVelocityAtTime:(NSTimeInterval)timestamp {
+ int first = -1;
+ int last = -1;
+ for(int i = 0; i < _spaceSwipeHistCount; ++i) {
+  if(timestamp - _spaceSwipeHistTime[i] <= 0.10) {
+   if(first < 0) first = i;
+   last = i;
+  }
+ }
+ if(first < 0) return 0.0;
+ if(last <= first) {
+  const NSTimeInterval dt = MAX(0.016, timestamp - _spaceSwipeHistTime[first]);
+  return _spaceSwipeHistOffset[first] / dt;
+ }
+ const NSTimeInterval dt = _spaceSwipeHistTime[last] - _spaceSwipeHistTime[first];
+ if(dt <= 0.002) {
+  const NSTimeInterval span = MAX(0.016, timestamp - _spaceSwipeHistTime[first]);
+  return (_spaceSwipeHistOffset[last] - _spaceSwipeHistOffset[first]) / span;
+ }
+ return (_spaceSwipeHistOffset[last] - _spaceSwipeHistOffset[first]) / dt;
+}
+- (NSEvent*)handleSidebarScrollEvent:(NSEvent*)event {
+ if(self.quitting || !self.spacesManager || self.spacesManager.spaces.count < 2) return event;
+ const NSEventPhase phase = event.phase;
+ const NSEventPhase momentum = event.momentumPhase;
+
+ // Discrete horizontal mouse wheel (no touch phase or momentum phase).
+ if(phase == NSEventPhaseNone && momentum == NSEventPhaseNone) {
+  const CGFloat dx = event.scrollingDeltaX;
+  const CGFloat dy = event.scrollingDeltaY;
+  if(fabs(dx) > fabs(dy) * 1.15 && fabs(dx) > 0.25) {
+   const NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+   if(now - self.lastSpaceSwipeAt >= 0.25) {
+    self.lastSpaceSwipeAt = now;
+    NSInteger cur = [self.spacesManager indexOfSpace:self.spacesManager.currentSpaceId];
+    if(dx < 0 && cur != NSNotFound && cur + 1 < (NSInteger)self.spacesManager.spaces.count) {
+     [self switchSpaceToId:self.spacesManager.spaces[cur + 1].identifier];
+    } else if(dx > 0 && cur != NSNotFound && cur > 0) {
+     [self switchSpaceToId:self.spacesManager.spaces[cur - 1].identifier];
+    }
+   }
+   return nil;
+  }
+  return event;
+ }
+
+ // Swallow post-swipe momentum events so vertical tab scrolling never jerks or re-triggers.
+ if(phase == NSEventPhaseNone && momentum != NSEventPhaseNone) {
+  if(self.spaceSwipeOwnMomentum) {
+   if((momentum & (NSEventPhaseEnded | NSEventPhaseCancelled)) ||
+      (event.timestamp - self.spaceSwipeEndedAt > 0.85)) {
+    self.spaceSwipeOwnMomentum = NO;
+   }
+   return nil;
+  }
+  return event;
+ }
+
+ self.spaceSwipeOwnMomentum = NO;
+
+ if(phase & NSEventPhaseMayBegin) {
+  if(self.spaceSwipeState == 2) [self resetSpaceSwipeVisualsAnimated:YES];
+  self.spaceSwipeState = 0;
+  self.spaceSwipeAccumX = 0.0;
+  self.spaceSwipeAccumY = 0.0;
+  self.spaceSwipeVelocity = 0.0;
+  [self resetSpaceSwipeHistory];
+  return event;
+ }
+
+ if(phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+  if(self.spaceSwipeState == 2) {
+   self.spaceSwipeOwnMomentum = YES;
+   self.spaceSwipeEndedAt = event.timestamp;
+   const BOOL cancelled = (phase & NSEventPhaseCancelled) != 0;
+   const CGFloat sideW = MAX(120.0, NSWidth(self.sidebar.bounds));
+   const CGFloat offset = self.spaceSwipeOffset;
+   const CGFloat vel = [self spaceSwipeReleaseVelocityAtTime:event.timestamp];
+   const NSInteger curIdx = [self.spacesManager indexOfSpace:self.spacesManager.currentSpaceId];
+   const NSInteger count = (NSInteger)self.spacesManager.spaces.count;
+
+   NSInteger targetIdx = curIdx;
+   if(!cancelled && curIdx != NSNotFound) {
+    const BOOL isFlick = fabs(vel) >= 5.0;
+    if(isFlick) {
+     // Negative velocity/offset moves content left (revealing the next Space on the right).
+     // Positive velocity/offset moves content right (revealing the previous Space on the left).
+     if(vel < 0.0 && curIdx + 1 < count) targetIdx = curIdx + 1;
+     else if(vel > 0.0 && curIdx > 0) targetIdx = curIdx - 1;
+    } else if(fabs(offset) >= sideW * 0.35) {
+     if(offset < 0.0 && curIdx + 1 < count) targetIdx = curIdx + 1;
+     else if(offset > 0.0 && curIdx > 0) targetIdx = curIdx - 1;
+    }
+   }
+
+   [self resetSpaceSwipeHistory];
+   if(targetIdx != NSNotFound && targetIdx != curIdx && targetIdx >= 0 && targetIdx < count) {
+    NSString* targetSpaceId = self.spacesManager.spaces[targetIdx].identifier;
+    // Reset transform right before switchSpaceToId captures clean outgoing snapshots,
+    // then continue the spring seamlessly from `offset`.
+    self.spaceSwipeCommitOffset = offset;
+    [self resetSpaceSwipeVisualsAnimated:NO];
+    [self switchSpaceToId:targetSpaceId];
+   } else {
+    [self resetSpaceSwipeVisualsAnimated:YES];
+   }
+   return nil;
+  }
+  self.spaceSwipeState = 0;
+  self.spaceSwipeAccumX = 0.0;
+  self.spaceSwipeAccumY = 0.0;
+  self.spaceSwipeVelocity = 0.0;
+  [self resetSpaceSwipeHistory];
+  return event;
+ }
+
+ // NSEventPhaseBegan / NSEventPhaseChanged / NSEventPhaseStationary
+ if(phase & NSEventPhaseBegan) {
+  self.spaceSwipeState = 1; // Pending axis lock
+  self.spaceSwipeAccumX = 0.0;
+  self.spaceSwipeAccumY = 0.0;
+  self.spaceSwipeOffset = 0.0;
+  self.spaceSwipeVelocity = 0.0;
+  self.spaceSwipeLastTime = event.timestamp;
+  [self resetSpaceSwipeHistory];
+  if(event.scrollingDeltaX == 0.0 && event.scrollingDeltaY == 0.0) {
+   return event;
+  }
+ }
+
+ if(self.spaceSwipeState == 3) return event; // Vertical scroll owns this gesture
+ if(self.spaceSwipeState == 0) {
+  self.spaceSwipeState = 1;
+  self.spaceSwipeAccumX = 0.0;
+  self.spaceSwipeAccumY = 0.0;
+  self.spaceSwipeOffset = 0.0;
+  self.spaceSwipeVelocity = 0.0;
+  self.spaceSwipeLastTime = event.timestamp;
+  [self resetSpaceSwipeHistory];
+ }
+
+ const CGFloat dx = event.scrollingDeltaX;
+ const CGFloat dy = event.scrollingDeltaY;
+ self.spaceSwipeAccumX += dx;
+ self.spaceSwipeAccumY += dy;
+ self.spaceSwipeLastTime = event.timestamp;
+
+ if(self.spaceSwipeState == 1) {
+  // Reject into vertical scrolling if vertical motion clearly dominates.
+  if(fabs(self.spaceSwipeAccumY) >= 12.0 && 2.0 * fabs(self.spaceSwipeAccumX) < fabs(self.spaceSwipeAccumY)) {
+   self.spaceSwipeState = 3;
+   return event;
+  }
+  // Lock into horizontal Space swipe on the first clear horizontal motion.
+  if(self.spaceSwipeAccumX != 0.0 && 1.5 * fabs(self.spaceSwipeAccumX) >= fabs(self.spaceSwipeAccumY)) {
+   self.spaceSwipeState = 2;
+   [self recordSpaceSwipeOffset:0.0 atTime:event.timestamp];
+  } else {
+   return event;
+  }
+ }
+
+ if(self.spaceSwipeState == 2) {
+  const CGFloat sideW = MAX(120.0, NSWidth(self.sidebar.bounds));
+  const NSInteger curIdx = [self.spacesManager indexOfSpace:self.spacesManager.currentSpaceId];
+  const NSInteger count = (NSInteger)self.spacesManager.spaces.count;
+  const BOOL canGoPrev = (curIdx != NSNotFound && curIdx > 0);
+  const BOOL canGoNext = (curIdx != NSNotFound && curIdx + 1 < count);
+
+  const CGFloat raw = self.spaceSwipeAccumX * 0.50;
+  CGFloat visual = raw;
+  const BOOL pastEdge = (raw > 0.0 && !canGoPrev) || (raw < 0.0 && !canGoNext);
+  if(pastEdge) {
+   const CGFloat dim = 255.0;
+   const CGFloat absRaw = fabs(raw);
+   const CGFloat band = (1.0 - 1.0 / (absRaw * 0.15 / dim + 1.0)) * dim;
+   visual = (raw >= 0.0) ? band : -band;
+  } else {
+   const CGFloat maxDrag = sideW * 0.90;
+   if(visual > maxDrag) visual = maxDrag;
+   if(visual < -maxDrag) visual = -maxDrag;
+  }
+
+  [self recordSpaceSwipeOffset:visual atTime:event.timestamp];
+  [self applySpaceSwipeVisualOffset:visual];
+
+  // Subtle alignment haptic when crossing midpoint during a drag to a valid neighbor Space.
+  int nextDetent = 0;
+  if(!pastEdge && fabs(visual) >= sideW * 0.42) {
+   nextDetent = (visual < 0.0) ? 1 : -1;
+  }
+  if(nextDetent != _spaceSwipeDetent) {
+   _spaceSwipeDetent = nextDetent;
+   [[NSHapticFeedbackManager defaultPerformer] performFeedbackPattern:NSHapticFeedbackPatternAlignment
+                                                      performanceTime:NSHapticFeedbackPerformanceTimeNow];
+  }
+  return nil;
+ }
+
+ return event;
 }
 - (void)sidebarSpacePillClicked:(id)sender {
+ (void)sender;
  if(self.sidebarSpacePill) [self showSpaceMenuForButton:self.sidebarSpacePill];
 }
+- (void)appendActionsForSpace:(SlateSpace*)target toMenu:(NSMenu*)menu {
+ if(!target || !menu) return;
+ NSString* targetId = target.identifier;
+ NSArray<SlateSpace*>* spaces = self.spacesManager.spaces;
+
+ NSString* renTitle = [NSString stringWithFormat:@"Rename “%@”…", target.name];
+ NSMenuItem* renItem = [menu addItemWithTitle:renTitle action:@selector(renameSpaceItem:) keyEquivalent:@""];
+ renItem.target = self;
+ renItem.representedObject = targetId;
+
+ NSMenu* iconSub = [[NSMenu alloc] initWithTitle:@"Icon"];
+ NSArray<NSString*>* icons = [SlateSpacesManager availableIcons];
+ NSArray<NSString*>* iconNames = [SlateSpacesManager availableIconNames];
+ for(NSUInteger i = 0; i < icons.count; ++i) {
+  NSString* sym = icons[i];
+  NSString* symName = (i < iconNames.count) ? iconNames[i] : sym;
+  NSMenuItem* iItem = [iconSub addItemWithTitle:symName action:@selector(selectSpaceIconItem:) keyEquivalent:@""];
+  iItem.target = self;
+  iItem.representedObject = @{@"space": targetId, @"icon": sym};
+  if(@available(macOS 11.0, *)) {
+   NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightRegular];
+   iItem.image = [[NSImage imageWithSystemSymbolName:sym accessibilityDescription:symName] imageWithSymbolConfiguration:cfg];
+  }
+  iItem.state = [target.symbol isEqualToString:sym] ? NSControlStateValueOn : NSControlStateValueOff;
+ }
+ NSMenuItem* iconItem = [menu addItemWithTitle:@"Icon" action:nil keyEquivalent:@""];
+ iconItem.submenu = iconSub;
+
+ NSMenu* colorSub = [[NSMenu alloc] initWithTitle:@"Accent"];
+ NSArray<NSDictionary*>* presets = [SlateSpacesManager accentPresets];
+ for(NSDictionary* p in presets) {
+  NSString* aid = p[@"id"];
+  NSString* title = p[@"title"];
+  NSColor* swatchCol = p[@"color"];
+  NSMenuItem* cItem = [colorSub addItemWithTitle:title action:@selector(selectSpaceAccentItem:) keyEquivalent:@""];
+  cItem.target = self;
+  cItem.representedObject = @{@"space": targetId, @"accent": aid};
+  cItem.image = AccentSwatch(swatchCol);
+  cItem.state = [target.accentId isEqualToString:aid] ? NSControlStateValueOn : NSControlStateValueOff;
+ }
+ NSMenuItem* colorItem = [menu addItemWithTitle:@"Accent" action:nil keyEquivalent:@""];
+ colorItem.submenu = colorSub;
+
+ [menu addItem:[NSMenuItem separatorItem]];
+
+ NSString* dlTitle = target.downloads.length
+  ? [NSString stringWithFormat:@"Downloads to “%@”…", [NSURL fileURLWithPath:target.downloads].lastPathComponent]
+  : @"Downloads Folder…";
+ NSMenuItem* dlItem = [menu addItemWithTitle:dlTitle action:@selector(chooseSpaceDownloadsItem:) keyEquivalent:@""];
+ dlItem.target = self;
+ dlItem.representedObject = targetId;
+
+ if(target.downloads.length) {
+  NSMenuItem* resetDl = [menu addItemWithTitle:@"Use Default Downloads Folder" action:@selector(resetSpaceDownloadsItem:) keyEquivalent:@""];
+  resetDl.target = self;
+  resetDl.representedObject = targetId;
+ }
+
+ NSMenuItem* settingsItem = [menu addItemWithTitle:@"Space Settings…" action:@selector(openSpaceSettingsForItem:) keyEquivalent:@""];
+ settingsItem.target = self;
+ settingsItem.representedObject = targetId;
+
+ NSInteger idx = [self.spacesManager indexOfSpace:targetId];
+ if(idx > 0 || idx < (NSInteger)spaces.count - 1) {
+  [menu addItem:[NSMenuItem separatorItem]];
+ }
+ if(idx > 0) {
+  NSMenuItem* leftItem = [menu addItemWithTitle:@"Move Left" action:@selector(moveSpaceLeftItem:) keyEquivalent:@""];
+  leftItem.target = self;
+  leftItem.representedObject = targetId;
+ }
+ if(idx < (NSInteger)spaces.count - 1) {
+  NSMenuItem* rightItem = [menu addItemWithTitle:@"Move Right" action:@selector(moveSpaceRightItem:) keyEquivalent:@""];
+  rightItem.target = self;
+  rightItem.representedObject = targetId;
+ }
+
+ if(!target.isFirst) {
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSString* delTitle = [NSString stringWithFormat:@"Delete “%@”…", target.name];
+  NSMenuItem* delItem = [menu addItemWithTitle:delTitle action:@selector(deleteSpaceItem:) keyEquivalent:@""];
+  delItem.target = self;
+  delItem.representedObject = targetId;
+ }
+}
 - (void)showSpaceMenuForSpaceId:(NSString*)spaceId fromView:(NSView*)view {
- (void)spaceId;
- if(view) [self showSpaceMenuForButton:view];
+ if(!view) return;
+ SlateSpace* target = [self.spacesManager spaceForIdentifier:spaceId] ?: self.spacesManager.currentSpace;
+ if(!target) {
+  [self showSpaceMenuForButton:view];
+  return;
+ }
+ NSMenu* menu = [[NSMenu alloc] initWithTitle:target.name ?: @"Space"];
+ if(![target.identifier isEqualToString:self.spacesManager.currentSpaceId]) {
+  NSString* swTitle = [NSString stringWithFormat:@"Switch to “%@”", target.name];
+  NSMenuItem* swItem = [menu addItemWithTitle:swTitle action:@selector(selectSpaceItem:) keyEquivalent:@""];
+  swItem.target = self;
+  swItem.representedObject = target.identifier;
+  [menu addItem:[NSMenuItem separatorItem]];
+ }
+ [self appendActionsForSpace:target toMenu:menu];
+ NSPoint pt = [view convertPoint:NSMakePoint(0, NSHeight(view.bounds) + 4) toView:nil];
+ [menu popUpMenuPositioningItem:nil atLocation:pt inView:view.window.contentView];
 }
 - (void)updateSidebarSpacePill {
  if(!self.sidebarSpacePill) return;
@@ -9109,15 +11145,11 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.sidebarSpacePill.hidden = !show;
  if(!show) return;
  NSColor* ink = self.accentInk ?: NSColor.labelColor;
- NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
- ps.lineBreakMode = NSLineBreakByTruncatingTail;
- NSDictionary* attrs = @{
-  NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
-  NSForegroundColorAttributeName: [ink colorWithAlphaComponent:0.90],
-  NSParagraphStyleAttributeName: ps
- };
- self.sidebarSpacePill.attributedTitle = [[NSAttributedString alloc] initWithString:cur.name ?: @"Space" attributes:attrs];
- self.sidebarSpacePill.toolTip = [NSString stringWithFormat:@"%@ — click to switch Spaces (⌃1–⌃9)", cur.name ?: @"Space"];
+ NSColor* dotColor = [SlateSpacesManager swatchColorForAccentId:cur.accentId hex:cur.accentHex];
+ if([self.sidebarSpacePill isKindOfClass:SlateSpacePillButton.class]) {
+  [(SlateSpacePillButton*)self.sidebarSpacePill configureWithName:cur.name ?: @"Space" dotColor:dotColor ink:ink];
+ }
+ self.sidebarSpacePill.toolTip = [NSString stringWithFormat:@"%@ — click to switch Spaces (⌃1–⌃9), right-click to customize", cur.name ?: @"Space"];
 }
 - (void)updateSidebarSearchChrome {
  if(!self.sidebarSearchWrap) return;
@@ -9292,6 +11324,9 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  NSMenuItem* newSp = [self.spacesMenu addItemWithTitle:@"New Space…" action:@selector(askNewSpace:) keyEquivalent:@"n"];
  newSp.keyEquivalentModifierMask = NSEventModifierFlagControl;
  newSp.target = self;
+ NSMenuItem* manageSp = [self.spacesMenu addItemWithTitle:@"Manage Spaces…" action:@selector(openSpaceSettingsForItem:) keyEquivalent:@""];
+ manageSp.target = self;
+ manageSp.representedObject = curId;
 }
 
 - (void)showSpaceMenuForButton:(NSView*)button {
@@ -9317,56 +11352,10 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  NSMenuItem* newItem = [menu addItemWithTitle:@"New Space…" action:@selector(askNewSpace:) keyEquivalent:@""];
  newItem.target = self;
 
- [menu addItem:[NSMenuItem separatorItem]];
  SlateSpace* cur = self.spacesManager.currentSpace;
  if(cur) {
-  NSString* renTitle = [NSString stringWithFormat:@"Rename “%@”…", cur.name];
-  NSMenuItem* renItem = [menu addItemWithTitle:renTitle action:@selector(renameCurrentSpace:) keyEquivalent:@""];
-  renItem.target = self;
-
-  NSMenu* iconSub = [[NSMenu alloc] initWithTitle:@"Icon"];
-  NSArray<NSString*>* icons = [SlateSpacesManager availableIcons];
-  NSArray<NSString*>* iconNames = [SlateSpacesManager availableIconNames];
-  for(NSUInteger i = 0; i < icons.count; ++i) {
-   NSString* sym = icons[i];
-   NSString* symName = (i < iconNames.count) ? iconNames[i] : sym;
-   NSMenuItem* iItem = [iconSub addItemWithTitle:symName action:@selector(selectSpaceIconItem:) keyEquivalent:@""];
-   iItem.target = self;
-   iItem.representedObject = sym;
-   if(@available(macOS 11.0, *)) {
-    NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightRegular];
-    iItem.image = [[NSImage imageWithSystemSymbolName:sym accessibilityDescription:symName] imageWithSymbolConfiguration:cfg];
-   }
-   iItem.state = [cur.symbol isEqualToString:sym] ? NSControlStateValueOn : NSControlStateValueOff;
-  }
-  NSMenuItem* iconItem = [menu addItemWithTitle:@"Icon" action:nil keyEquivalent:@""];
-  iconItem.submenu = iconSub;
-
-  NSInteger curIdx = [self.spacesManager indexOfSpace:cur.identifier];
-  if(curIdx > 0) {
-   NSMenuItem* leftItem = [menu addItemWithTitle:@"Move Left" action:@selector(moveCurrentSpaceLeft:) keyEquivalent:@""];
-   leftItem.target = self;
-  }
-  if(curIdx < (NSInteger)spaces.count - 1) {
-   NSMenuItem* rightItem = [menu addItemWithTitle:@"Move Right" action:@selector(moveCurrentSpaceRight:) keyEquivalent:@""];
-   rightItem.target = self;
-  }
-
-  NSString* dlTitle = cur.downloads.length ? [NSString stringWithFormat:@"Downloads to “%@”…", [NSURL fileURLWithPath:cur.downloads].lastPathComponent] : @"Downloads Folder…";
-  NSMenuItem* dlItem = [menu addItemWithTitle:dlTitle action:@selector(chooseSpaceDownloads:) keyEquivalent:@""];
-  dlItem.target = self;
-
-  if(cur.downloads.length) {
-   NSMenuItem* resetDl = [menu addItemWithTitle:@"Downloads to Default Folder" action:@selector(resetSpaceDownloads:) keyEquivalent:@""];
-   resetDl.target = self;
-  }
-
-  if(!cur.isFirst) {
-   [menu addItem:[NSMenuItem separatorItem]];
-   NSString* delTitle = [NSString stringWithFormat:@"Delete “%@”…", cur.name];
-   NSMenuItem* delItem = [menu addItemWithTitle:delTitle action:@selector(deleteCurrentSpace:) keyEquivalent:@""];
-   delItem.target = self;
-  }
+  [menu addItem:[NSMenuItem separatorItem]];
+  [self appendActionsForSpace:cur toMenu:menu];
  }
 
  NSPoint pt = [button convertPoint:NSMakePoint(0, NSHeight(button.bounds) + 4) toView:nil];
@@ -9374,6 +11363,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 
 - (void)spaceBadgeClicked:(id)sender {
+ (void)sender;
  if(self.spaceBadgeButton) [self showSpaceMenuForButton:self.spaceBadgeButton];
 }
 
@@ -9389,57 +11379,38 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  NSAttributedString* attrTitle = [[NSAttributedString alloc] initWithString:letter attributes:attrs];
  self.spaceBadgeButton.attributedTitle = attrTitle;
  self.spaceBadgeButton.toolTip = [NSString stringWithFormat:@"%@ — ⌃1–⌃9 to switch", curSpace.name];
- NSColor* bg = [NSColor systemBlueColor];
- if(curSpace.colour == 1) bg = [NSColor systemIndigoColor];
- else if(curSpace.colour == 2) bg = [NSColor systemPurpleColor];
- else if(curSpace.colour == 3) bg = [NSColor systemPinkColor];
- else if(curSpace.colour == 4) bg = [NSColor systemRedColor];
- else if(curSpace.colour == 5) bg = [NSColor systemOrangeColor];
- else if(curSpace.colour == 6) bg = [NSColor systemYellowColor];
- else if(curSpace.colour == 7) bg = [NSColor systemGreenColor];
- else if(curSpace.colour == 8) bg = [NSColor systemTealColor];
+ NSColor* bg = [SlateSpacesManager swatchColorForAccentId:curSpace.accentId hex:curSpace.accentHex];
  self.spaceBadgeButton.layer.backgroundColor = bg.CGColor;
 }
 
 - (void)askNewSpace:(id)sender {
- NSAlert* alert = [[NSAlert alloc] init];
- alert.messageText = @"New Space";
- alert.informativeText = @"Its own tabs. Signed in where your other spaces are, unless it starts afresh.";
-
- NSView* box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 260, 56)];
- NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 30, 260, 24)];
- field.placeholderString = @"Work";
- field.stringValue = @"Work";
- [box addSubview:field];
-
- NSButton* fresh = [NSButton checkboxWithTitle:@"Start signed out, with its own cookies" target:nil action:nil];
- fresh.frame = NSMakeRect(0, 0, 260, 22);
- [box addSubview:fresh];
-
- alert.accessoryView = box;
- [alert addButtonWithTitle:@"Create"];
- [alert addButtonWithTitle:@"Cancel"];
- alert.window.initialFirstResponder = field;
-
- [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse resp) {
-  if(resp != NSAlertFirstButtonReturn) return;
-  NSString* name = [field.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-  if(!name.length) name = @"Work";
-  BOOL sharesSignIns = (fresh.state != NSControlStateValueOn);
-  SlateSpace* s = [self.spacesManager addSpaceNamed:name icon:nil sharesSignIns:sharesSignIns];
-  if(s) {
-   [self switchSpaceToId:s.identifier];
+ (void)sender;
+ SlateNewSpaceSheet* sheet = [[SlateNewSpaceSheet alloc] initWithSpacesManager:self.spacesManager];
+ __weak SlateDelegate* weakSelf = self;
+ sheet.onCreate = ^(NSString* name, NSString* icon, NSString* accentId, BOOL sharesSignIns, NSString* shareSpaceId) {
+  SlateDelegate* s = weakSelf;
+  if(!s) return;
+  SlateSpace* created = [s.spacesManager addSpaceNamed:name
+                                                  icon:icon
+                                              accentId:accentId
+                                         sharesSignIns:sharesSignIns
+                                  shareDataWithSpaceId:shareSpaceId];
+  if(created) {
+   [s switchSpaceToId:created.identifier];
   }
+ };
+ [self.window beginSheet:sheet completionHandler:^(NSModalResponse resp) {
+  (void)resp;
  }];
 }
 
-- (void)renameCurrentSpace:(id)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- if(!cur) return;
+- (void)renameSpaceWithId:(NSString*)spaceId {
+ SlateSpace* target = [self.spacesManager spaceForIdentifier:spaceId] ?: self.spacesManager.currentSpace;
+ if(!target) return;
  NSAlert* alert = [[NSAlert alloc] init];
  alert.messageText = @"Rename Space";
  NSTextField* field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
- field.stringValue = cur.name ?: @"";
+ field.stringValue = target.name ?: @"";
  alert.accessoryView = field;
  [alert addButtonWithTitle:@"Rename"];
  [alert addButtonWithTitle:@"Cancel"];
@@ -9449,92 +11420,153 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   if(resp != NSAlertFirstButtonReturn) return;
   NSString* name = [field.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
   if(name.length) {
-   [self.spacesManager renameSpace:cur.identifier toName:name];
-   [self.sidebarFoot updateDoors];
-   [self rebuildSpacesMenu];
-   [self updateSpaceBadge];
+   [self.spacesManager renameSpace:target.identifier toName:name];
+   [self refreshSpacesUI];
   }
  }];
 }
+- (void)renameSpaceItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ [self renameSpaceWithId:spaceId];
+}
+- (void)renameCurrentSpace:(id)sender {
+ (void)sender;
+ [self renameSpaceWithId:self.spacesManager.currentSpaceId];
+}
 
 - (void)selectSpaceIconItem:(NSMenuItem*)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- NSString* icon = sender.representedObject;
- if(cur && [icon isKindOfClass:NSString.class]) {
-  [self.spacesManager setSpaceIcon:cur.identifier icon:icon];
-  [self.sidebarFoot updateDoors];
-  [self rebuildSpacesMenu];
-  [self updateSpaceBadge];
+ NSString* spaceId = self.spacesManager.currentSpaceId;
+ NSString* icon = nil;
+ if([sender.representedObject isKindOfClass:NSDictionary.class]) {
+  NSDictionary* info = sender.representedObject;
+  spaceId = info[@"space"] ?: spaceId;
+  icon = info[@"icon"];
+ } else if([sender.representedObject isKindOfClass:NSString.class]) {
+  icon = sender.representedObject;
+ }
+ if(spaceId.length && icon.length) {
+  [self.spacesManager setSpaceIcon:spaceId icon:icon];
+  [self refreshSpacesUI];
  }
 }
+- (void)selectSpaceAccentItem:(NSMenuItem*)sender {
+ NSDictionary* info = [sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+ NSString* spaceId = info[@"space"];
+ NSString* accentId = info[@"accent"];
+ if(spaceId.length && accentId.length) {
+  [self.spacesManager setSpaceAccent:spaceId accentId:accentId hex:@"" hex2:@""];
+  [self refreshSpacesUI];
+ }
+}
+- (void)openSpaceSettingsForItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ [[SlateSettingsPanel sharedPanel] showForSlateDelegate:self spaceId:spaceId];
+}
 
-- (void)moveCurrentSpaceLeft:(id)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- if(!cur) return;
- NSInteger idx = [self.spacesManager indexOfSpace:cur.identifier];
+- (void)moveSpaceLeftItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ NSInteger idx = [self.spacesManager indexOfSpace:spaceId];
  if(idx > 0) {
-  [self.spacesManager moveSpace:cur.identifier toIndex:idx - 1];
-  [self rebuildSpacesMenu];
+  [self.spacesManager moveSpace:spaceId toIndex:idx - 1];
+  [self refreshSpacesUI];
  }
 }
-
+- (void)moveSpaceRightItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ NSInteger idx = [self.spacesManager indexOfSpace:spaceId];
+ if(idx != NSNotFound && idx < (NSInteger)self.spacesManager.spaces.count - 1) {
+  [self.spacesManager moveSpace:spaceId toIndex:idx + 1];
+  [self refreshSpacesUI];
+ }
+}
+- (void)moveCurrentSpaceLeft:(id)sender {
+ (void)sender;
+ NSString* spaceId = self.spacesManager.currentSpaceId;
+ NSInteger idx = [self.spacesManager indexOfSpace:spaceId];
+ if(idx > 0) {
+  [self.spacesManager moveSpace:spaceId toIndex:idx - 1];
+  [self refreshSpacesUI];
+ }
+}
 - (void)moveCurrentSpaceRight:(id)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- if(!cur) return;
- NSInteger idx = [self.spacesManager indexOfSpace:cur.identifier];
- if(idx < (NSInteger)self.spacesManager.spaces.count - 1) {
-  [self.spacesManager moveSpace:cur.identifier toIndex:idx + 1];
-  [self rebuildSpacesMenu];
+ (void)sender;
+ NSString* spaceId = self.spacesManager.currentSpaceId;
+ NSInteger idx = [self.spacesManager indexOfSpace:spaceId];
+ if(idx != NSNotFound && idx < (NSInteger)self.spacesManager.spaces.count - 1) {
+  [self.spacesManager moveSpace:spaceId toIndex:idx + 1];
+  [self refreshSpacesUI];
  }
 }
 
-- (void)chooseSpaceDownloads:(id)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- if(!cur) return;
+- (void)chooseSpaceDownloadsItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ SlateSpace* target = [self.spacesManager spaceForIdentifier:spaceId];
+ if(!target) return;
  NSOpenPanel* panel = [NSOpenPanel openPanel];
  panel.canChooseDirectories = YES;
  panel.canChooseFiles = NO;
  panel.canCreateDirectories = YES;
  panel.prompt = @"Use for This Space";
- panel.message = @"Downloads in this space go here. Cancel keeps the folder it has.";
+ panel.message = [NSString stringWithFormat:@"Downloads in “%@” will save here.", target.name ?: @"Space"];
  [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse resp) {
   if(resp == NSModalResponseOK && panel.URL) {
-   [self.spacesManager setSpaceDownloads:cur.identifier folder:panel.URL.path];
-   [SlateDownloadManager sharedManager].downloadsDirectory = panel.URL.path;
+   [self.spacesManager setSpaceDownloads:target.identifier folder:panel.URL.path];
+   [self syncDownloadsDirectoryForCurrentSpace];
   }
  }];
 }
-
-- (void)resetSpaceDownloads:(id)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- if(!cur) return;
- [self.spacesManager setSpaceDownloads:cur.identifier folder:nil];
- NSString* envDown = NSProcessInfo.processInfo.environment[@"SLATE_DOWNLOADS_DIR"];
- if(envDown.length && envDown.isAbsolutePath) {
-  [SlateDownloadManager sharedManager].downloadsDirectory = envDown;
- } else {
-  [SlateDownloadManager sharedManager].downloadsDirectory = NSSearchPathForDirectoriesInDomains(NSDownloadsDirectory, NSUserDomainMask, YES).firstObject;
- }
+- (void)chooseSpaceDownloads:(id)sender {
+ (void)sender;
+ NSMenuItem* dummy = [[NSMenuItem alloc] init];
+ dummy.representedObject = self.spacesManager.currentSpaceId;
+ [self chooseSpaceDownloadsItem:dummy];
 }
 
-- (void)deleteCurrentSpace:(id)sender {
- SlateSpace* cur = self.spacesManager.currentSpace;
- if(!cur || cur.isFirst) return;
+- (void)resetSpaceDownloadsItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ if(!spaceId.length) return;
+ [self.spacesManager setSpaceDownloads:spaceId folder:nil];
+ [self syncDownloadsDirectoryForCurrentSpace];
+}
+- (void)resetSpaceDownloads:(id)sender {
+ (void)sender;
+ [self.spacesManager setSpaceDownloads:self.spacesManager.currentSpaceId folder:nil];
+ [self syncDownloadsDirectoryForCurrentSpace];
+}
+
+- (void)deleteSpaceWithId:(NSString*)spaceId {
+ SlateSpace* target = [self.spacesManager spaceForIdentifier:spaceId];
+ if(!target || target.isFirst) return;
  NSAlert* alert = [[NSAlert alloc] init];
- alert.messageText = [NSString stringWithFormat:@"Delete “%@”?", cur.name];
- alert.informativeText = @"Its tabs close, and its cookies and sign-ins are erased from this Mac. History and bookmarks stay.";
- NSButton* delBtn = [alert addButtonWithTitle:@"Delete"];
+ alert.messageText = [NSString stringWithFormat:@"Delete “%@”?", target.name];
+ NSArray<SlateSpace*>* sharing = [self.spacesManager spacesSharingDataWith:target.identifier];
+ if([self.spacesManager spaceHasIsolatedStore:target] && sharing.count == 0) {
+  alert.informativeText = @"Its tabs will close and its isolated cookies and sign-ins will be erased from this Mac. History and bookmarks stay.";
+ } else {
+  alert.informativeText = @"Its tabs will close. Shared cookies and sign-ins used by other Spaces stay intact.";
+ }
+ NSButton* delBtn = [alert addButtonWithTitle:@"Delete Space"];
  [delBtn setHasDestructiveAction:YES];
  [alert addButtonWithTitle:@"Cancel"];
 
  [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse resp) {
   if(resp == NSAlertFirstButtonReturn) {
-   NSString* delId = cur.identifier;
-   [self switchSpaceToId:[SlateSpace firstSpaceIdentifier]];
+   NSString* delId = target.identifier;
+   if([delId isEqualToString:self.spacesManager.currentSpaceId]) {
+    [self switchSpaceToId:[SlateSpace firstSpaceIdentifier]];
+   }
    [self.spacesManager deleteSpace:delId];
-   [self rebuildSpacesMenu];
+   [self refreshSpacesUI];
   }
  }];
+}
+- (void)deleteSpaceItem:(NSMenuItem*)sender {
+ NSString* spaceId = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : self.spacesManager.currentSpaceId;
+ [self deleteSpaceWithId:spaceId];
+}
+- (void)deleteCurrentSpace:(id)sender {
+ (void)sender;
+ [self deleteSpaceWithId:self.spacesManager.currentSpaceId];
 }
 - (void)layoutOmnibox {
  const auto* tab=model.find(model.selected());
@@ -9853,11 +11885,23 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   ((void (*)(id, SEL))objc_msgSend)(webView, togglePipSel);
   return;
  }
- // Older WebKit builds may not expose the native toggle. The video API is a
- // best-effort fallback; unlike the native toggle it can require page gesture.
- std::string frameArg = it->second.primary_media_frame.empty() ? "" : ",frameId:'" + it->second.primary_media_frame + "'";
+ // Direct defaultClientWorld call avoids the extra window.postMessage macrotask hop on the main frame.
+ NSString* frameArg = it->second.primary_media_frame.empty()
+  ? @"null"
+  : [NSString stringWithFormat:@"'%s'", it->second.primary_media_frame.c_str()];
+ NSString* directJs = [NSString stringWithFormat:
+  @"if(window.__slateTriggerPiP)window.__slateTriggerPiP(%@,%@);else window.postMessage({type:'slatePiPEnter',manual:%@%@},'*');",
+  manual ? @"true" : @"false", frameArg, manual ? @"true" : @"false",
+  it->second.primary_media_frame.empty() ? @"" : [NSString stringWithFormat:@",frameId:'%s'", it->second.primary_media_frame.c_str()]];
+ if(webView) {
+  if(@available(macOS 11.0, *)) {
+   [webView evaluateJavaScript:directJs inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:nil];
+   return;
+  }
+ }
+ std::string frameStr = it->second.primary_media_frame.empty() ? "" : ",frameId:'" + it->second.primary_media_frame + "'";
  it->second.engine->execute_script("window.postMessage({type:'slatePiPEnter',manual:" +
-   std::string(manual ? "true" : "false") + frameArg + "}, '*')");
+   std::string(manual ? "true" : "false") + frameStr + "}, '*')");
 }
 - (void)exitNativePiPForTab:(TabId)identifier {
  auto it = runtimes.find(identifier);
@@ -9866,6 +11910,16 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  if(@available(macOS 12.0, *)) {
   if(webView) {
    [webView closeAllMediaPresentationsWithCompletionHandler:nil];
+   return;
+  }
+ }
+ if(webView) {
+  if(@available(macOS 11.0, *)) {
+   NSString* frameArg = it->second.primary_media_frame.empty()
+    ? @"null"
+    : [NSString stringWithFormat:@"'%s'", it->second.primary_media_frame.c_str()];
+   NSString* js = [NSString stringWithFormat:@"if(window.__slateExitPiP)window.__slateExitPiP(%@);", frameArg];
+   [webView evaluateJavaScript:js inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:nil];
    return;
   }
  }
@@ -9938,7 +11992,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  const TabId selected=model.selected();
  auto playing=[&](TabId identifier) {
   auto it=runtimes.find(identifier);
-  return it!=runtimes.end() && it->second.video_playing && it->second.user_started_media;
+  return it!=runtimes.end() && it->second.video_playing && it->second.user_started_media && !it->second.immersed;
  };
  if(playing(selected)) { [self requestAutoPiPForTab:selected origin:2]; return; }
  if(workspace.visible_for(selected)) {
@@ -9959,13 +12013,36 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 - (void)appDidResignActive:(NSNotification*)notification {
  (void)notification;
+ if(self.sidebarPeeking) [self hideSidebarPeek];
+ [self syncSidebarPeekMonitors];
  [self autoPiPForVisibleWorkspace];
- slate::PurgeWebKitMemoryCaches(false);
- slate::trim_process_memory(false);
+ // Throttle 120Hz ProMotion wakeups and muted autoplay videos while Slate is in the background.
+ for(auto& [tid, rt] : runtimes) {
+  if(rt.engine && !rt.pip_active && rt.auto_pip_origin == 0 && !rt.immersed) {
+   rt.engine->set_app_active(false);
+  }
+ }
+ [self syncBrowserOcclusion];
+ // Only trim if browser footprint is genuinely high; avoid waking idle WebContent processes on every app switch.
+ if(memorySample.browser_footprint_bytes > 160ULL * 1024ULL * 1024ULL) {
+  __weak SlateDelegate* weakSelf = self;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+   SlateDelegate* s = weakSelf;
+   if(!s || s.quitting || [NSApp isActive]) return;
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    slate::trim_process_memory(false);
+   });
+  });
+ }
 }
 - (void)appDidBecomeActive:(NSNotification*)notification {
  (void)notification;
+ [self syncSidebarPeekMonitors];
  [self returnAutoPiPForVisibleWorkspace];
+ for(auto& [tid, rt] : runtimes) {
+  if(rt.engine) rt.engine->set_app_active(true);
+ }
+ [self syncBrowserOcclusion];
 }
 - (IBAction)triggerAutofillAction:(id)sender {
  if(!credentials) [self loadCredentialsWhenRequested];
@@ -10103,8 +12180,12 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  NSScrollView* scroll=self.tabList.enclosingScrollView;
  const BOOL rail=[self sidebarIconRail];
  if(scroll) {
-  scroll.hasVerticalScroller=!rail;
+  scroll.hasVerticalScroller=NO;
   scroll.hasHorizontalScroller=NO;
+  scroll.autohidesScrollers=YES;
+  scroll.scrollerStyle=NSScrollerStyleOverlay;
+  if(scroll.verticalScroller) scroll.verticalScroller.hidden=YES;
+  if(scroll.horizontalScroller) scroll.horizontalScroller.hidden=YES;
   scroll.horizontalScrollElasticity=NSScrollElasticityNone;
  }
  NSTableColumn* column=self.tabList.tableColumns.firstObject;
@@ -10123,8 +12204,8 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  column.minWidth=rail ? kRailBubble : 24;
  column.maxWidth=targetW;
  column.width=targetW;
- self.tabList.rowHeight=rail ? kRailRow : 28;
- self.tabList.intercellSpacing=NSMakeSize(0,2);
+ self.tabList.rowHeight=rail ? kRailRow : kArdiaRowPitch;
+ self.tabList.intercellSpacing=NSZeroSize;
  [self.tabList sizeLastColumnToFit];
 }
 - (void)setSidebarWidthLive:(CGFloat)width {
@@ -10364,8 +12445,11 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  self.splitPreviewTitle.frame=NSMakeRect(44,15,155,20);
 }
 - (void)syncPageGeometry {
- if(self.syncingGeometry || self.quitting || self.chromeAnimating) return;
+ if(self.syncingGeometry || self.quitting) return;
  self.syncingGeometry=YES;
+ [NSAnimationContext beginGrouping];
+ NSAnimationContext.currentContext.duration = 0.0;
+ NSAnimationContext.currentContext.allowsImplicitAnimation = NO;
  [CATransaction begin];
  [CATransaction setDisableActions:YES];
  FreezeWebLayer(self.content);
@@ -10478,9 +12562,10 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
      (isSplit && !workspace.contains(identifier))) continue;
   FreezeWebLayer(item.host);
   const NSRect target=isSplit ? WebFillRect(item.host.superview ?: self.content) : fill;
-  const BOOL moved=!NSEqualRects(item.host.frame,target);
-  if(moved) item.host.frame=target;
-  if(item.engine && moved) item.engine->host_geometry_changed();
+  if(!NSEqualRects(item.host.frame,target)) item.host.frame=target;
+  // Always reconcile the inner WKWebView frame with host.bounds so animated sidebar
+  // toggles can never leave the web view narrower than its container.
+  if(item.engine) item.engine->host_geometry_changed();
  }
  for(size_t i=0;i<self.splitDividers.count;++i) {
   NSView* div=self.splitDividers[i];
@@ -10507,6 +12592,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
   [self layoutSplitOverlay];
  }
  [CATransaction commit];
+ [NSAnimationContext endGrouping];
  self.syncingGeometry=NO;
 }
 - (void)notifyBrowserGeometry {
@@ -10670,11 +12756,45 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  if([self isSidebarSearchActive]) return nil;
  const auto rows = [self sidebarRows];
  if (row < 0 || static_cast<size_t>(row) >= rows.size()) return nil;
+ if (rows[row].kind == SideRow::Kind::Group) {
+  if(self.renamingGroupId.length && [self.renamingGroupId isEqualToString:Text(rows[row].group)]) return nil;
+  NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+  [item setString:Text(rows[row].group) forType:@"slate.group.id"];
+  return item;
+ }
  if (rows[row].kind != SideRow::Kind::Tab) return nil;
  NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
  [item setString:[NSString stringWithFormat:@"%ld", (long)row] forType:@"slate.tab.drag"];
  [item setString:[NSString stringWithFormat:@"%llu",(unsigned long long)rows[row].tab] forType:@"slate.tab.id"];
  return item;
+}
+- (NSString*)sidebarDraggedGroup:(id<NSDraggingInfo>)info {
+ if(info.draggingSource!=self.tabList) return nil;
+ NSString* gid=[info.draggingPasteboard stringForType:@"slate.group.id"];
+ return (gid.length && model.find_group(gid.UTF8String)) ? gid : nil;
+}
+- (void)clearDropHighlights {
+ if(!self.dropHighlightGroupId.length && !self.dropHighlightTabId) return;
+ self.dropHighlightGroupId = nil;
+ self.dropHighlightTabId = 0;
+ if(!self.tabList) return;
+ const NSInteger n = self.tabList.numberOfRows;
+ for(NSInteger r = 0; r < n; ++r) {
+  NSTableRowView* rv = [self.tabList rowViewAtRow:r makeIfNecessary:NO];
+  if([rv isKindOfClass:SlateCapsuleRow.class]) [(SlateCapsuleRow*)rv updateLayer];
+ }
+}
+- (void)setDropHighlightGroup:(NSString*)groupId tab:(TabId)tabId {
+ const BOOL sameGroup = (!self.dropHighlightGroupId && !groupId) || [self.dropHighlightGroupId isEqualToString:groupId];
+ if(sameGroup && self.dropHighlightTabId == tabId) return;
+ self.dropHighlightGroupId = groupId;
+ self.dropHighlightTabId = tabId;
+ if(!self.tabList) return;
+ const NSInteger n = self.tabList.numberOfRows;
+ for(NSInteger r = 0; r < n; ++r) {
+  NSTableRowView* rv = [self.tabList rowViewAtRow:r makeIfNecessary:NO];
+  if([rv isKindOfClass:SlateCapsuleRow.class]) [(SlateCapsuleRow*)rv updateLayer];
+ }
 }
 - (TabId)sidebarTabAtRow:(NSInteger)row {
  const auto rows=[self sidebarRows];
@@ -10741,7 +12861,13 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  willBeginAtPoint:(NSPoint)screenPoint forRowIndexes:(NSIndexSet*)rowIndexes {
  const auto rows=[self sidebarRows];
  const NSUInteger row=rowIndexes.firstIndex;
- if(row==NSNotFound || row>=rows.size() || rows[row].kind!=SideRow::Kind::Tab) return;
+ if(row==NSNotFound || row>=rows.size()) return;
+ if(rows[row].kind==SideRow::Kind::Group) {
+  self.groupDragStarted=YES;
+  [self hideSplitDrag];
+  return;
+ }
+ if(rows[row].kind!=SideRow::Kind::Tab) return;
  [self hideSplitDrag];
  self.splitSourceTab=rows[row].tab;
  self.splitDragCancelled=NO;
@@ -10782,78 +12908,216 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [NSRunLoop.mainRunLoop addTimer:self.splitDragTimer forMode:NSEventTrackingRunLoopMode];
 }
 - (NSDragOperation)tableView:(NSTableView *)tableView validateDrop:(id<NSDraggingInfo>)info proposedRow:(NSInteger)row proposedDropOperation:(NSTableViewDropOperation)operation {
- const TabId source=[self sidebarDraggedTab:info];
- if(!source) return NSDragOperationNone;
  const auto rows=[self sidebarRows];
- if(self.splitDragCancelled) return NSDragOperationNone;
- if(operation==NSTableViewDropOn) {
-  if(row<0 || (size_t)row>=rows.size()) return NSDragOperationNone;
+ // Clamp drops below the trailing "+ New Tab" row so nothing lands after it.
+ const NSInteger maxDropRow = (!rows.empty() && rows.back().kind == SideRow::Kind::NewTab)
+  ? static_cast<NSInteger>(rows.size()) - 1 : static_cast<NSInteger>(rows.size());
+ if(NSString* draggedGroup=[self sidebarDraggedGroup:info]) {
+  [self clearDropHighlights];
+  [self hideSplitDrag];
+  NSInteger clamped = MIN(MAX(0, row), maxDropRow);
+  if(operation == NSTableViewDropOn) {
+   [tableView setDropRow:clamped dropOperation:NSTableViewDropAbove];
+  } else if(clamped != row) {
+   [tableView setDropRow:clamped dropOperation:NSTableViewDropAbove];
+  }
+  // Disallow dropping a group inside itself.
+  const std::string gId = draggedGroup.UTF8String;
+  if(clamped > 0 && static_cast<size_t>(clamped) < rows.size()) {
+   const auto& above = rows[clamped - 1];
+   const auto& below = rows[clamped];
+   auto rowGroup = [&](const SideRow& sr) -> std::string {
+    if(sr.kind == SideRow::Kind::Group) return sr.group;
+    if(sr.kind == SideRow::Kind::Tab) {
+     const auto* t = model.find(sr.tab);
+     return t ? t->group_id : "";
+    }
+    return "";
+   };
+   if(rowGroup(above) == gId && rowGroup(below) == gId) return NSDragOperationNone;
+  }
   return NSDragOperationMove;
  }
+
+ const TabId source=[self sidebarDraggedTab:info];
+ if(!source) { [self clearDropHighlights]; return NSDragOperationNone; }
+ if(self.splitDragCancelled) { [self clearDropHighlights]; return NSDragOperationNone; }
+ if(operation==NSTableViewDropOn) {
+  if(row<0 || (size_t)row>=rows.size()) { [self clearDropHighlights]; return NSDragOperationNone; }
+  if(rows[row].kind==SideRow::Kind::NewTab) {
+   [self clearDropHighlights];
+   [tableView setDropRow:maxDropRow dropOperation:NSTableViewDropAbove];
+   return NSDragOperationMove;
+  }
+  if(rows[row].kind==SideRow::Kind::Tab) {
+   if(rows[row].tab == source) { [self clearDropHighlights]; return NSDragOperationNone; }
+   const auto* targetTab = model.find(rows[row].tab);
+   if(targetTab && !targetTab->group_id.empty()) {
+    [self setDropHighlightGroup:Text(targetTab->group_id) tab:0];
+   } else {
+    [self setDropHighlightGroup:nil tab:rows[row].tab];
+   }
+   [self hideSplitDrag];
+   return NSDragOperationMove;
+  }
+  if(rows[row].kind==SideRow::Kind::Group) {
+   [self setDropHighlightGroup:Text(rows[row].group) tab:0];
+   [self hideSplitDrag];
+   return NSDragOperationMove;
+  }
+  [self clearDropHighlights];
+  return NSDragOperationNone;
+ }
+ [self clearDropHighlights];
+ if(row > maxDropRow) [tableView setDropRow:maxDropRow dropOperation:NSTableViewDropAbove];
  [self hideSplitDrag];
  return NSDragOperationMove;
 }
 - (BOOL)tableView:(NSTableView *)tableView acceptDrop:(id<NSDraggingInfo>)info row:(NSInteger)row dropOperation:(NSTableViewDropOperation)dropOperation {
- const TabId draggedTabId=[self sidebarDraggedTab:info];
- if(!draggedTabId || row<0) return NO;
+ [self clearDropHighlights];
  const auto rows=[self sidebarRows];
- if(self.splitDragCancelled) return NO;
- if(dropOperation==NSTableViewDropOn && (size_t)row<rows.size() && rows[row].kind==SideRow::Kind::Tab) {
-  const TabId target=rows[row].tab;
-  if(workspace.member(draggedTabId)) return [self extractSplitTab:draggedTabId before:target];
-  model.move_tab_before(draggedTabId,target);
-  [self hideSplitDrag]; [self refresh]; [self scheduleSave]; return YES;
- }
- std::string targetGroupId = "";
- TabId beforeTabId = 0;
-
- if (dropOperation == NSTableViewDropOn && row < static_cast<NSInteger>(rows.size()) && rows[row].kind == SideRow::Kind::Group) {
-  targetGroupId = rows[row].group;
-  // Placed at the end of the group, so beforeTabId = 0 (but wait, what if there are un-grouped tabs? It would go to the VERY end. Let's find the first tab NOT in this group).
-  // Actually, we can just find the first tab after this group.
-  for(size_t i = row + 1; i < rows.size(); ++i) {
-   if (rows[i].kind == SideRow::Kind::Tab) {
+ auto firstTabAtOrAfterRow = [&](NSInteger startRow, const std::string& skipGroup) -> TabId {
+  for(NSInteger i = MAX(0, startRow); static_cast<size_t>(i) < rows.size(); ++i) {
+   if(rows[i].kind == SideRow::Kind::Tab) {
     const auto* t = model.find(rows[i].tab);
-    if (t && t->group_id != targetGroupId) {
-     beforeTabId = rows[i].tab;
-     break;
+    if(t && (skipGroup.empty() || t->group_id != skipGroup)) return t->id;
+   } else if(rows[i].kind == SideRow::Kind::Group) {
+    if(!skipGroup.empty() && rows[i].group == skipGroup) continue;
+    for(const auto& t : model.tabs()) {
+     if(!t.pinned && !self.detachedTabs[@(t.id)] && t.group_id == rows[i].group) return t.id;
     }
-   } else if (rows[i].kind == SideRow::Kind::Group) {
-    // Next group starts. The next tab will definitely be beforeTabId, but we can't get it if it's collapsed.
-    // Actually, just finding the next tab in the model that is NOT in this group is easier.
-    break;
    }
   }
-  if (!beforeTabId) {
-   // Let's just find the first tab in model.tabs() that comes after the tabs of this group.
-   // This is getting complicated. Let's just use move_tab_before with a 0 beforeTabId to put it at the very end of tabs_, which naturally works since orderedIds groups them!
+  return 0;
+ };
+
+ // Case 1: Reordering an entire Group block.
+ if(NSString* draggedGroup=[self sidebarDraggedGroup:info]) {
+  const std::string gId = draggedGroup.UTF8String;
+  const TabId beforeTabId = firstTabAtOrAfterRow(row, gId);
+  if(model.move_group_before(gId, beforeTabId)) {
+   [self refresh];
+   [self scheduleSave];
+   return YES;
   }
- } else {
-  if (row < static_cast<NSInteger>(rows.size())) {
-   if (rows[row].kind == SideRow::Kind::Tab) {
-    const auto* t = model.find(rows[row].tab);
-    if (t) targetGroupId = t->group_id;
-    beforeTabId = rows[row].tab;
-   } else if (rows[row].kind == SideRow::Kind::Group) {
-    targetGroupId = "";
-    // Dropping before a group. This effectively means dropping at the end of the un-grouped tabs.
-    // Let's just set targetGroupId = "" and beforeTabId = 0.
+  return NO;
+ }
+
+ const TabId draggedTabId=[self sidebarDraggedTab:info];
+ if(!draggedTabId || row<0) return NO;
+ if(self.splitDragCancelled) return NO;
+
+ auto detachFromSplitIfNeeded = [&]() {
+  if(workspace.member(draggedTabId)) {
+   workspace.remove(draggedTabId);
+   self.displayedSplitLeft = 0;
+   self.displayedSplitRight = 0;
+   self.displayedSplitSignature = @"";
+  }
+ };
+
+ // Case 2: Dragging a Tab ONTO another Tab -> join its group OR create a new group in-place!
+ if(dropOperation==NSTableViewDropOn && (size_t)row<rows.size() && rows[row].kind==SideRow::Kind::Tab) {
+  const TabId target=rows[row].tab;
+  if(!target || target==draggedTabId) return NO;
+  const auto* targetTab=model.find(target);
+  const auto* sourceTab=model.find(draggedTabId);
+  if(!targetTab || !sourceTab) return NO;
+  detachFromSplitIfNeeded();
+
+  // Find the tab right after target so dragged lands immediately after target.
+  TabId afterTarget = 0;
+  bool seenTarget = false;
+  for(const auto& t : model.tabs()) {
+   if(t.id == target) { seenTarget = true; continue; }
+   if(seenTarget && t.id != draggedTabId) { afterTarget = t.id; break; }
+  }
+
+  if(!targetTab->group_id.empty()) {
+   const std::string targetGroup = targetTab->group_id;
+   model.set_tab_group(draggedTabId, targetGroup);
+   model.move_tab_before(draggedTabId, afterTarget);
+   model.place_group_contiguous(targetGroup);
+   model.set_group_collapsed(targetGroup, false);
+  } else {
+   try {
+    const std::string autoTitle = SlateAutoGroupTitle({targetTab, sourceTab});
+    const std::string newGroupId = model.add_group(autoTitle);
+    model.set_tab_group(target, newGroupId);
+    model.set_tab_group(draggedTabId, newGroupId);
+    model.move_tab_before(draggedTabId, afterTarget);
+    model.place_group_contiguous(newGroupId);
+   } catch(const std::exception&) {
+    NSBeep();
+    return NO;
+   }
+  }
+  [self hideSplitDrag];
+  [self refresh];
+  [self scheduleSave];
+  return YES;
+ }
+
+ // Case 3: Dragging a Tab ONTO a Group Header -> add tab to the end of that group.
+ if(dropOperation == NSTableViewDropOn && static_cast<size_t>(row) < rows.size() && rows[row].kind == SideRow::Kind::Group) {
+  const std::string targetGroupId = rows[row].group;
+  if(!model.find_group(targetGroupId)) return NO;
+  detachFromSplitIfNeeded();
+  // Find the first tab AFTER all current members of targetGroupId so dragged lands at the group's end.
+  TabId afterGroup = 0;
+  bool inTarget = false;
+  for(const auto& t : model.tabs()) {
+   if(t.id == draggedTabId) continue;
+   if(t.group_id == targetGroupId) { inTarget = true; continue; }
+   if(inTarget) { afterGroup = t.id; break; }
+  }
+  model.set_tab_group(draggedTabId, targetGroupId);
+  model.move_tab_before(draggedTabId, afterGroup);
+  model.place_group_contiguous(targetGroupId);
+  [self hideSplitDrag];
+  [self refresh];
+  [self scheduleSave];
+  return YES;
+ }
+
+ // Case 4: Dragging a Tab BETWEEN rows -> enter/stay in group if between group rows, else ungroup in-place.
+ std::string targetGroupId = "";
+ TabId beforeTabId = firstTabAtOrAfterRow(row, "");
+
+ const BOOL hasBelow = (static_cast<size_t>(row) < rows.size());
+ const BOOL hasAbove = (row > 0 && static_cast<size_t>(row - 1) < rows.size());
+ if(hasBelow && rows[row].kind == SideRow::Kind::Tab) {
+  const auto* belowTab = model.find(rows[row].tab);
+  if(belowTab && !belowTab->group_id.empty()) {
+   // Only enter/stay in belowTab's group if the row above is part of the same group (header or member).
+   if(hasAbove) {
+    const auto& above = rows[row - 1];
+    if(above.kind == SideRow::Kind::Group && above.group == belowTab->group_id) {
+     targetGroupId = belowTab->group_id;
+    } else if(above.kind == SideRow::Kind::Tab) {
+     const auto* aboveTab = model.find(above.tab);
+     if(aboveTab && aboveTab->group_id == belowTab->group_id) targetGroupId = belowTab->group_id;
+    }
    }
   }
  }
 
  if(workspace.member(draggedTabId)) {
   if(beforeTabId && workspace.same_pair(draggedTabId,beforeTabId)) return NO;
-  workspace.remove(draggedTabId); self.displayedSplitLeft=0; self.displayedSplitRight=0;
+  detachFromSplitIfNeeded();
  }
  model.set_tab_group(draggedTabId, targetGroupId);
- model.move_tab_before(draggedTabId, beforeTabId);
+ if(beforeTabId != draggedTabId) model.move_tab_before(draggedTabId, beforeTabId);
+ if(!targetGroupId.empty()) model.place_group_contiguous(targetGroupId);
+ [self hideSplitDrag];
  [self refresh];
  [self scheduleSave];
  return YES;
 }
 - (void)tableView:(NSTableView *)tableView draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)screenPoint operation:(NSDragOperation)operation {
+ [self clearDropHighlights];
  [self stopSplitDragTracking];
+ self.groupDragStarted = NO;
  const TabId draggedTabId=self.splitSourceTab;
  self.splitDragCandidateTab=0;
  if(self.splitDragCancelled || !draggedTabId || !model.find(draggedTabId)) {
@@ -10945,7 +13209,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  if(rows[row].kind==SideRow::Kind::NewTab) return kArdiaRowPitch;
  NSString* gid=nil;
  const NSInteger gPos=[self groupRowPositionForRow:row outGroupId:&gid];
- return (gPos==3) ? (kArdiaRowPitch + kArdiaGroupInset) : kArdiaRowPitch;
+ return (gPos==3) ? (kArdiaRowPitch + 4.0) : kArdiaRowPitch;
 }
 - (NSTableRowView*)tableView:(NSTableView*)table rowViewForRow:(NSInteger)row {
  static NSUserInterfaceItemIdentifier const kRowReuseId = @"SlateCapsuleRow";
@@ -11027,6 +13291,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
    cell.identifier=kGroupCellId;
   }
   cell.owner=self;
+  cell.hovering=NO;
   cell.autoresizingMask=NSViewWidthSizable | NSViewHeightSizable;
   if(group) {
    const BOOL animateChevron = self.pendingFoldGroupId.length && [self.pendingFoldGroupId isEqualToString:Text(group->id)];
@@ -11130,6 +13395,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 - (NSMenu*)groupPickMenuForTab:(TabId)identifier {
  NSMenu* menu=[[NSMenu alloc] init];
+ const BOOL dark=[self isDarkAppearance];
  NSMenuItem* none=[menu addItemWithTitle:@"None" action:@selector(assignTabGroup:) keyEquivalent:@""];
  none.target=self; none.representedObject=@{@"tab":@(identifier),@"group":@""};
  const auto* tab=model.find(identifier);
@@ -11138,35 +13404,313 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  for(const auto& group:model.groups()) {
   NSMenuItem* item=[menu addItemWithTitle:Text(group.title) action:@selector(assignTabGroup:) keyEquivalent:@""];
   item.target=self; item.representedObject=@{@"tab":@(identifier),@"group":Text(group.id)};
+  item.image=SlateGroupSwatchImage(group.color, dark);
   item.state=tab && tab->group_id==group.id ? NSControlStateValueOn : NSControlStateValueOff;
  }
  [menu addItem:[NSMenuItem separatorItem]];
- NSMenuItem* create=[menu addItemWithTitle:@"New Group…" action:@selector(newTabGroup:) keyEquivalent:@""];
+ NSMenuItem* create=[menu addItemWithTitle:@"New Group" action:@selector(newTabGroup:) keyEquivalent:@""];
  create.target=self; create.representedObject=@(identifier);
+ if(@available(macOS 11.0, *)) create.image=SlateCachedSymbol(@"folder.badge.plus", nil, 12.0, NSFontWeightMedium);
+ return menu;
+}
+- (NSMenu*)groupColorSubmenuForGroup:(NSString*)groupId currentColor:(const std::string&)currentColor {
+ NSMenu* menu=[[NSMenu alloc] initWithTitle:@"Color"];
+ const BOOL dark=[self isDarkAppearance];
+ auto addColorItem = [&](NSString* title, NSString* colorKey) {
+  NSMenuItem* item=[menu addItemWithTitle:title action:@selector(setGroupColorMenuItem:) keyEquivalent:@""];
+  item.target=self;
+  item.representedObject=@{@"group": groupId ?: @"", @"color": colorKey ?: @""};
+  item.image=SlateGroupSwatchImage(colorKey.UTF8String ?: "", dark);
+  item.state=(currentColor == std::string(colorKey.UTF8String ?: "")) ? NSControlStateValueOn : NSControlStateValueOff;
+ };
+ addColorItem(@"None", @"none");
+ addColorItem(@"Neutral", @"");
+ [menu addItem:[NSMenuItem separatorItem]];
+ for(const auto& spec : kSlateGroupColors) {
+  addColorItem(Text(spec.name), Text(spec.id));
+ }
  return menu;
 }
 - (NSMenu*)groupMenu:(NSString*)groupId {
  NSMenu* menu=[[NSMenu alloc] init];
  const auto* group=model.find_group(groupId.UTF8String ?: "");
- NSMenuItem* rename=[menu addItemWithTitle:@"Rename Group…" action:@selector(renameTabGroup:) keyEquivalent:@""];
+ const std::string curColor = group ? group->color : "";
+
+ NSMenuItem* newTab=[menu addItemWithTitle:@"New Tab in Group" action:@selector(newTabInGroupMenuItem:) keyEquivalent:@""];
+ newTab.target=self; newTab.representedObject=groupId;
+ if(@available(macOS 11.0, *)) newTab.image=SlateCachedSymbol(@"plus.app", nil, 12.0, NSFontWeightMedium);
+
+ NSMenuItem* copyLinks=[menu addItemWithTitle:@"Copy All Links" action:@selector(copyGroupLinksMenuItem:) keyEquivalent:@""];
+ copyLinks.target=self; copyLinks.representedObject=groupId;
+ if(@available(macOS 11.0, *)) copyLinks.image=SlateCachedSymbol(@"link", nil, 12.0, NSFontWeightMedium);
+
+ NSMenuItem* dup=[menu addItemWithTitle:@"Duplicate Group" action:@selector(duplicateGroupMenuItem:) keyEquivalent:@""];
+ dup.target=self; dup.representedObject=groupId;
+ if(@available(macOS 11.0, *)) dup.image=SlateCachedSymbol(@"plus.square.on.square", nil, 12.0, NSFontWeightMedium);
+
+ [menu addItem:[NSMenuItem separatorItem]];
+
+ NSMenuItem* rename=[menu addItemWithTitle:@"Rename" action:@selector(renameTabGroup:) keyEquivalent:@""];
  rename.target=self; rename.representedObject=groupId;
+ if(@available(macOS 11.0, *)) rename.image=SlateCachedSymbol(@"pencil", nil, 12.0, NSFontWeightMedium);
+
  NSMenuItem* automatic=[menu addItemWithTitle:@"Name from Tabs" action:@selector(autoNameTabGroup:) keyEquivalent:@""];
  automatic.target=self; automatic.representedObject=groupId;
- NSMenuItem* fold=[menu addItemWithTitle:(group && group->collapsed) ? @"Show Tabs" : @"Hide Tabs" action:@selector(toggleNamedGroup:) keyEquivalent:@""];
+
+ NSMenuItem* colorItem=[menu addItemWithTitle:@"Color" action:nil keyEquivalent:@""];
+ colorItem.submenu=[self groupColorSubmenuForGroup:groupId currentColor:curColor];
+ if(@available(macOS 11.0, *)) colorItem.image=SlateCachedSymbol(@"paintpalette", nil, 12.0, NSFontWeightMedium);
+
+ NSMenuItem* fold=[menu addItemWithTitle:(group && group->collapsed) ? @"Expand Group" : @"Collapse Group" action:@selector(toggleNamedGroup:) keyEquivalent:@""];
  fold.target=self; fold.representedObject=groupId;
- NSMenuItem* remove=[menu addItemWithTitle:@"Delete Group" action:@selector(deleteTabGroup:) keyEquivalent:@""];
- remove.target=self; remove.representedObject=groupId;
+ if(@available(macOS 11.0, *)) fold.image=SlateCachedSymbol((group && group->collapsed) ? @"chevron.down" : @"chevron.up", nil, 11.0, NSFontWeightMedium);
+
+ [menu addItem:[NSMenuItem separatorItem]];
+
+ NSMenuItem* ungroup=[menu addItemWithTitle:@"Ungroup" action:@selector(ungroupTabGroup:) keyEquivalent:@""];
+ ungroup.target=self; ungroup.representedObject=groupId;
+ if(@available(macOS 11.0, *)) ungroup.image=SlateCachedSymbol(@"folder.badge.minus", nil, 12.0, NSFontWeightMedium);
+
+ NSMenuItem* closeGrp=[menu addItemWithTitle:@"Close Group" action:@selector(closeTabGroupMenuItem:) keyEquivalent:@""];
+ closeGrp.target=self; closeGrp.representedObject=groupId;
+ if(@available(macOS 11.0, *)) closeGrp.image=SlateCachedSymbol(@"xmark", nil, 11.0, NSFontWeightMedium);
+
  return menu;
 }
+- (std::string)groupColorIdForGroup:(NSString*)groupId {
+ if(!groupId.length) return {};
+ const auto* g=model.find_group(groupId.UTF8String);
+ return g ? g->color : std::string();
+}
+- (NSUInteger)tabCountInGroup:(NSString*)groupId {
+ if(!groupId.length) return 0;
+ const std::string gid = groupId.UTF8String;
+ NSUInteger count = 0;
+ for(const auto& t : model.tabs()) {
+  if(!t.pinned && !self.detachedTabs[@(t.id)] && t.group_id == gid) ++count;
+ }
+ return count;
+}
+- (void)beginInlineRenameForGroup:(NSString*)groupId {
+ if(!groupId.length || !model.find_group(groupId.UTF8String)) return;
+ self.renamingGroupId = groupId;
+ [self refresh];
+ auto focusHeader = ^{
+  if(![self.renamingGroupId isEqualToString:groupId]) return;
+  if([self sidebarRevealed] && ![self sidebarIconRail] && self.tabList) {
+   const auto& rows = [self sidebarRows];
+   for(size_t i = 0; i < rows.size(); ++i) {
+    if(rows[i].kind == SideRow::Kind::Group && [Text(rows[i].group) isEqualToString:groupId]) {
+     [self.tabList scrollRowToVisible:static_cast<NSInteger>(i)];
+     NSView* v = [self.tabList viewAtColumn:0 row:static_cast<NSInteger>(i) makeIfNecessary:YES];
+     if([v isKindOfClass:SlateGroupHeader.class]) [(SlateGroupHeader*)v focusInlineRename];
+     break;
+    }
+   }
+  } else if([self stripRevealed] && self.tabPills) {
+   for(NSView* v in self.tabPills.arrangedSubviews) {
+    if([v isKindOfClass:SlateTabGroupPill.class] && [((SlateTabGroupPill*)v).groupId isEqualToString:groupId]) {
+     [(SlateTabGroupPill*)v focusInlineRename];
+     break;
+    }
+   }
+  }
+ };
+ focusHeader();
+ dispatch_async(dispatch_get_main_queue(), focusHeader);
+}
+- (void)commitInlineRenameForGroup:(NSString*)groupId title:(NSString*)title {
+ if(self.renamingGroupId && [self.renamingGroupId isEqualToString:groupId]) self.renamingGroupId = nil;
+ if(groupId.length && title.length) {
+  model.rename_group(groupId.UTF8String, title.UTF8String);
+ }
+ [self refresh];
+ [self scheduleSave];
+}
+- (void)cancelInlineRenameForGroup:(NSString*)groupId {
+ (void)groupId;
+ self.renamingGroupId = nil;
+ [self refresh];
+}
+- (void)newTabInGroup:(NSString*)groupId {
+ if(self.quitting || !groupId.length) return;
+ const std::string gid = groupId.UTF8String;
+ if(!model.find_group(gid)) return;
+ try {
+  [self rememberSwitcherTab:model.selected()];
+  const TabId newId = model.add("about:blank", false);
+  model.set_tab_group(newId, gid);
+  model.place_group_contiguous(gid);
+  model.set_group_collapsed(gid, false);
+  [self activateTab:newId];
+  [self refresh];
+  [self scheduleSave];
+  [self focusAddress:nil];
+ } catch(const std::exception&) { NSBeep(); }
+}
+- (void)newTabInGroupMenuItem:(NSMenuItem*)sender {
+ NSString* gid = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
+ [self newTabInGroup:gid];
+}
+- (void)copyGroupLinks:(NSString*)groupId {
+ if(!groupId.length) return;
+ const std::string gid = groupId.UTF8String;
+ NSMutableArray<NSString*>* urls = [NSMutableArray array];
+ for(const auto& t : model.tabs()) {
+  if(t.group_id == gid && !t.url.empty() && t.url != "about:blank") {
+   [urls addObject:Text(t.url)];
+  }
+ }
+ if(!urls.count) return;
+ NSPasteboard* pb = [NSPasteboard generalPasteboard];
+ [pb clearContents];
+ [pb setString:[urls componentsJoinedByString:@"\n"] forType:NSPasteboardTypeString];
+}
+- (void)copyGroupLinksMenuItem:(NSMenuItem*)sender {
+ NSString* gid = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
+ [self copyGroupLinks:gid];
+}
+- (void)duplicateGroupWithId:(NSString*)groupId {
+ if(self.quitting || !groupId.length) return;
+ const std::string gid = groupId.UTF8String;
+ const auto* srcGroup = model.find_group(gid);
+ if(!srcGroup) return;
+ const std::string titleCopy = srcGroup->title;
+ const std::string colorCopy = srcGroup->color;
+ std::vector<std::pair<std::string, std::string>> copies;
+ for(const auto& t : model.tabs()) {
+  if(t.group_id == gid && !t.pinned && !self.detachedTabs[@(t.id)]) {
+   copies.emplace_back(t.url, t.title);
+  }
+ }
+ if(copies.empty()) return;
+ try {
+  const std::string newGid = model.add_group(titleCopy);
+  if(!colorCopy.empty()) model.set_group_color(newGid, colorCopy);
+  TabId firstNew = 0;
+  for(const auto& [url, title] : copies) {
+   const TabId tid = model.add(url, false);
+   if(!title.empty()) model.update(tid, {}, title);
+   model.set_tab_group(tid, newGid);
+   if(!firstNew) firstNew = tid;
+  }
+  model.place_group_contiguous(newGid);
+  if(firstNew) [self activateTab:firstNew];
+  [self refresh];
+  [self scheduleSave];
+ } catch(const std::exception&) { NSBeep(); }
+}
+- (void)duplicateGroupMenuItem:(NSMenuItem*)sender {
+ NSString* gid = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
+ [self duplicateGroupWithId:gid];
+}
+- (void)setGroupColor:(NSString*)colorId forGroup:(NSString*)groupId {
+ if(!groupId.length) return;
+ if(model.set_group_color(groupId.UTF8String, colorId.UTF8String ?: "")) {
+  [self refresh];
+  [self scheduleSave];
+ }
+}
+- (void)setGroupColorMenuItem:(NSMenuItem*)sender {
+ NSDictionary* info = [sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+ if(!info) return;
+ [self setGroupColor:info[@"color"] forGroup:info[@"group"]];
+}
+- (void)ungroupWithId:(NSString*)groupId {
+ if(!groupId.length) return;
+ if([self.renamingGroupId isEqualToString:groupId]) self.renamingGroupId = nil;
+ if(model.remove_group(groupId.UTF8String)) {
+  [self refresh];
+  [self scheduleSave];
+ }
+}
+- (void)ungroupTabGroup:(NSMenuItem*)sender {
+ NSString* gid = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
+ [self ungroupWithId:gid];
+}
+- (void)closeGroupWithId:(NSString*)groupId {
+ if(!groupId.length) return;
+ const std::string gid = groupId.UTF8String;
+ if([self.renamingGroupId isEqualToString:groupId]) self.renamingGroupId = nil;
+ std::vector<TabId> members;
+ for(const auto& t : model.tabs()) {
+  if(t.group_id == gid) members.push_back(t.id);
+ }
+ if(members.empty()) {
+  model.remove_group(gid);
+  [self refresh];
+  [self scheduleSave];
+  return;
+ }
+ for(TabId tid : members) {
+  [self closeTabWithId:tid];
+ }
+ // Remove group record if still present (e.g. closing tabs asynchronously or empty).
+ bool anyLeft = false;
+ for(const auto& t : model.tabs()) if(t.group_id == gid) { anyLeft = true; break; }
+ if(!anyLeft) model.remove_group(gid);
+ [self refresh];
+ [self scheduleSave];
+}
+- (void)closeTabGroupMenuItem:(NSMenuItem*)sender {
+ NSString* gid = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
+ [self closeGroupWithId:gid];
+}
+- (void)newGroupWithTabMenuItem:(NSMenuItem*)sender {
+ const TabId tid = [sender.representedObject isKindOfClass:NSNumber.class]
+  ? static_cast<TabId>([sender.representedObject unsignedLongLongValue]) : model.selected();
+ const auto* tab = model.find(tid);
+ if(!tab || tab->pinned) return;
+ try {
+  const std::string title = SlateAutoGroupTitle({tab});
+  const std::string gid = model.add_group(title);
+  model.set_tab_group(tid, gid);
+  model.place_group_contiguous(gid);
+  if((self.verticalTabs && !self.tabsCollapsed && ![self sidebarIconRail]) || [self stripRevealed]) {
+   [self beginInlineRenameForGroup:Text(gid)];
+  } else {
+   [self refresh];
+  }
+  [self scheduleSave];
+ } catch(const std::exception&) { NSBeep(); }
+}
+- (void)removeTabFromGroupMenuItem:(NSMenuItem*)sender {
+ const TabId tid = [sender.representedObject isKindOfClass:NSNumber.class]
+  ? static_cast<TabId>([sender.representedObject unsignedLongLongValue]) : model.selected();
+ if(model.set_tab_group(tid, "")) {
+  [self refresh];
+  [self scheduleSave];
+ }
+}
+- (void)moveTabToGroupMenuItem:(NSMenuItem*)sender {
+ NSDictionary* info = [sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+ if(!info) return;
+ const TabId tid = static_cast<TabId>([info[@"tab"] unsignedLongLongValue]);
+ NSString* gid = [info[@"group"] isKindOfClass:NSString.class] ? info[@"group"] : @"";
+ if(!tid || !gid.length) return;
+ if(model.set_tab_group(tid, gid.UTF8String)) {
+  model.place_group_contiguous(gid.UTF8String);
+  model.set_group_collapsed(gid.UTF8String, false);
+  [self refresh];
+  [self scheduleSave];
+ }
+}
 - (void)assignTabGroup:(NSMenuItem*)sender {
- NSDictionary* selection=[sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
- if(!selection) return;
- const TabId identifier=[selection[@"tab"] unsignedLongLongValue];
- NSString* groupId=selection[@"group"];
- if(!model.set_tab_group(identifier, groupId.UTF8String ?: "")) return;
- if(groupId.length) {
-  model.pin(identifier,false);
-  model.set_group_collapsed(groupId.UTF8String,false);
+ TabId identifier = model.selected();
+ NSString* groupId = @"";
+ if([sender.representedObject isKindOfClass:NSDictionary.class]) {
+  NSDictionary* selection = sender.representedObject;
+  identifier = [selection[@"tab"] unsignedLongLongValue];
+  groupId = [selection[@"group"] isKindOfClass:NSString.class] ? selection[@"group"] : @"";
+ } else if([sender.representedObject isKindOfClass:NSString.class]) {
+  groupId = sender.representedObject;
+ }
+ const std::string gid = groupId.UTF8String ?: "";
+ if(!model.set_tab_group(identifier, gid)) return;
+ if(!gid.empty()) {
+  model.pin(identifier, false);
+  model.place_group_contiguous(gid);
+  model.set_group_collapsed(gid, false);
  }
  [self refresh]; [self scheduleSave];
 }
@@ -11183,29 +13727,24 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
  [self toggleGroupCollapsed:[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @""];
 }
 - (void)newTabGroup:(id)sender {
- const TabId identifier=([sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:NSNumber.class])
+ const TabId tid = ([sender isKindOfClass:NSMenuItem.class] && [[sender representedObject] isKindOfClass:NSNumber.class])
   ? [[sender representedObject] unsignedLongLongValue] : [self activeBrowserTab];
- const auto* tab=model.find(identifier);
- if(!tab || model.closing(identifier)) return;
- const std::string suggestion=slate::suggested_group_title({*tab});
- NSString* spaceId=[self.spacesManager.currentSpaceId copy];
- NSAlert* alert=[[NSAlert alloc] init];
- alert.messageText=@"New tab group";
- alert.informativeText=@"A name is suggested from this tab. Keep it or enter your own.";
- NSTextField* field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,220,24)];
- field.stringValue=Text(suggestion);
- alert.accessoryView=field;
- [alert addButtonWithTitle:@"Create"]; [alert addButtonWithTitle:@"Cancel"];
- [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
-  if(response!=NSAlertFirstButtonReturn || self.quitting) return;
-  try {
-   if(![spaceId isEqualToString:self.spacesManager.currentSpaceId] || !model.find(identifier) || model.closing(identifier)) return;
-   const auto id=model.add_group(field.stringValue.length ? std::string(field.stringValue.UTF8String) : suggestion);
-   model.set_tab_group(identifier, id);
-   model.pin(identifier,false);
-   [self refresh]; [self scheduleSave];
-  } catch(const std::exception&) { NSBeep(); }
- }];
+ const auto* tab = model.find(tid);
+ if(!tab || model.closing(tid)) return;
+ try {
+  const std::string title = slate::suggested_group_title({*tab});
+  const std::string gid = model.add_group(title);
+  if(!tab->pinned) {
+   model.set_tab_group(tid, gid);
+   model.place_group_contiguous(gid);
+  }
+  if((self.verticalTabs && !self.tabsCollapsed && ![self sidebarIconRail]) || [self stripRevealed]) {
+   [self beginInlineRenameForGroup:Text(gid)];
+  } else {
+   [self refresh];
+  }
+  [self scheduleSave];
+ } catch(const std::exception&) { NSBeep(); }
 }
 - (void)autoNameTabGroup:(NSMenuItem*)sender {
  NSString* groupId=[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
@@ -11238,8 +13777,12 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 - (void)renameTabGroup:(NSMenuItem*)sender {
  NSString* groupId=[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
- const auto* group=model.find_group(groupId.UTF8String ?: "");
- if(!group) return;
+ if(!groupId.length || !model.find_group(groupId.UTF8String)) return;
+ if((self.verticalTabs && !self.tabsCollapsed && ![self sidebarIconRail]) || [self stripRevealed]) {
+  [self beginInlineRenameForGroup:groupId];
+  return;
+ }
+ const auto* group=model.find_group(groupId.UTF8String);
  NSAlert* alert=[[NSAlert alloc] init];
  alert.messageText=@"Rename group";
  NSTextField* field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,220,24)];
@@ -11255,7 +13798,7 @@ static NSString* DisplayURLForOmnibox(NSString* raw, BOOL revealFull) {
 }
 - (void)deleteTabGroup:(NSMenuItem*)sender {
  NSString* groupId=[sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : @"";
- if(model.remove_group(groupId.UTF8String ?: "")) { [self refresh]; [self scheduleSave]; }
+ [self ungroupWithId:groupId];
 }
 - (void)updateBookmarkChrome {
  if(!self.bookmarkButton) return;
@@ -11555,9 +14098,19 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   if(!self.faviconFetchAttempted) self.faviconFetchAttempted=[NSMutableSet set];
   if(![self.faviconFetchAttempted containsObject:host]) {
    [self.faviconFetchAttempted addObject:host];
-   NSURL* icoURL=[NSURL URLWithString:[NSString stringWithFormat:@"https://%@/favicon.ico", host]];
+   NSString* encodedHost=[host stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet] ?: host;
+   NSMutableArray<NSURL*>* candidates=[NSMutableArray array];
+   for(NSString* urlStr in @[
+    [NSString stringWithFormat:@"https://%@/favicon.ico", host],
+    [NSString stringWithFormat:@"https://%@/apple-touch-icon.png", host],
+    [NSString stringWithFormat:@"https://%@/favicon-32x32.png", host],
+    [NSString stringWithFormat:@"https://www.google.com/s2/favicons?domain=%@&sz=64", encodedHost]
+   ]) {
+    NSURL* u=[NSURL URLWithString:urlStr];
+    if(u) [candidates addObject:u];
+   }
    __weak SlateDelegate* weakSelf=self;
-   [[SlateFaviconLoader sharedLoader] loadURL:icoURL private:NO completion:^(NSData* png) {
+   [[SlateFaviconLoader sharedLoader] loadURLs:candidates private:NO completion:^(NSData* png) {
     if(!png.length || !weakSelf || weakSelf.quitting) return;
     NSImage* img=[[NSImage alloc] initWithData:png];
     if(!img) return;
@@ -11608,46 +14161,86 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  NSArray<NSView*>* pills = self.tabPills.arrangedSubviews;
  if (pills.count == 0) return;
 
- const CGFloat spacing = self.tabPills.spacing;
+ const CGFloat defaultSpacing = self.tabPills.spacing;
+ CGFloat totalSpacing = 0;
+ for (NSUInteger i = 0; i + 1 < pills.count; ++i) {
+  const CGFloat custom = [self.tabPills customSpacingAfterView:pills[i]];
+  totalSpacing += (custom == NSStackViewSpacingUseDefault) ? defaultSpacing : custom;
+ }
+ totalSpacing += self.tabPills.edgeInsets.left + self.tabPills.edgeInsets.right;
+
  NSInteger unpinnedCount = 0;
- CGFloat fixedWidthTotal = 0;
+ CGFloat pinnedWidth = 0;
+ CGFloat groupPreferredTotal = 0;
+ CGFloat groupRenamingFixed = 0;
+ CGFloat groupShrinkableTotal = 0;
 
  for (NSView* view in pills) {
   if ([view isKindOfClass:SlateTabGroupPill.class]) {
-   fixedWidthTotal += ((SlateTabGroupPill*)view).widthConstraint.constant + spacing;
+   SlateTabGroupPill* gp = (SlateTabGroupPill*)view;
+   const CGFloat pref = gp.preferredWidth > 0 ? gp.preferredWidth : gp.widthConstraint.constant;
+   groupPreferredTotal += pref;
+   if (gp.renaming) {
+    groupRenamingFixed += pref;
+   } else {
+    groupShrinkableTotal += pref;
+   }
   } else if ([view isKindOfClass:SlateTabPill.class]) {
    SlateTabPill* pill = (SlateTabPill*)view;
    const auto* tab = model.find(pill.tabId);
    if (tab && tab->pinned) {
-    fixedWidthTotal += kCompactTabWidth + spacing;
+    pinnedWidth += kCompactTabWidth;
    } else {
     unpinnedCount++;
    }
   }
  }
 
+ // Gently compress non-renaming group pills only when the strip is genuinely crowded.
+ const CGFloat minTabsNeeded = unpinnedCount * kCompactTabWidth;
+ CGFloat groupScale = 1.0;
+ if (groupShrinkableTotal > 0) {
+  const CGFloat maxBudgetForShrinkableGroups = availW - totalSpacing - pinnedWidth - minTabsNeeded - groupRenamingFixed;
+  if (groupShrinkableTotal > maxBudgetForShrinkableGroups && maxBudgetForShrinkableGroups > 0) {
+   groupScale = maxBudgetForShrinkableGroups / groupShrinkableTotal;
+  } else if (maxBudgetForShrinkableGroups <= 0) {
+   groupScale = 0.0;
+  }
+ }
+
+ CGFloat actualGroupTotal = 0;
+ for (NSView* view in pills) {
+  if ([view isKindOfClass:SlateTabGroupPill.class]) {
+   SlateTabGroupPill* gp = (SlateTabGroupPill*)view;
+   const CGFloat pref = gp.preferredWidth > 0 ? gp.preferredWidth : 72.0;
+   const CGFloat gw = gp.renaming ? pref : MAX(44.0, floor(pref * groupScale));
+   gp.widthConstraint.constant = gw;
+   actualGroupTotal += gw;
+  }
+ }
+
  if (unpinnedCount == 0) {
-  self.tabStripWidth.constant = MIN(availW, MAX(36.0, fixedWidthTotal));
+  self.tabStripWidth.constant = MIN(availW, MAX(36.0, pinnedWidth + actualGroupTotal + totalSpacing));
   return;
  }
 
+ const CGFloat availForUnpinned = MAX(0.0, availW - pinnedWidth - actualGroupTotal - totalSpacing);
+
  if (regularTabs) {
-  CGFloat totalSpacing = (pills.count - 1) * spacing;
-  CGFloat availForUnpinned = availW - (fixedWidthTotal - unpinnedCount * spacing) - totalSpacing;
   CGFloat targetW = floor(availForUnpinned / (CGFloat)unpinnedCount);
   targetW = MAX(kCompactTabWidth, MIN(154.0, targetW));
 
-  CGFloat calculatedTotal = 0;
+  CGFloat calculatedTotal = totalSpacing;
   for (NSView* view in pills) {
    if ([view isKindOfClass:SlateTabPill.class]) {
     SlateTabPill* pill = (SlateTabPill*)view;
     const auto* tab = model.find(pill.tabId);
     if (tab && tab->pinned) {
      pill.widthConstraint.constant = kCompactTabWidth;
-     calculatedTotal += kCompactTabWidth + spacing;
+     calculatedTotal += kCompactTabWidth;
     } else {
      pill.widthConstraint.constant = targetW;
-     calculatedTotal += targetW + spacing;
+     calculatedTotal += targetW;
      if (pill.closeButton) {
       if (pill.selectedTab) {
        pill.closeButton.hidden = (targetW < 48.0);
@@ -11657,50 +14250,53 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
      }
     }
    } else if ([view isKindOfClass:SlateTabGroupPill.class]) {
-    calculatedTotal += ((SlateTabGroupPill*)view).widthConstraint.constant + spacing;
+    calculatedTotal += ((SlateTabGroupPill*)view).widthConstraint.constant;
    }
   }
   self.tabStripWidth.constant = MIN(availW, MAX(36.0, calculatedTotal));
  } else {
-  CGFloat naturalTotal = 0;
+  CGFloat naturalUnpinned = 0;
   for (NSView* view in pills) {
    if ([view isKindOfClass:SlateTabPill.class]) {
     SlateTabPill* pill = (SlateTabPill*)view;
     const auto* tab = model.find(pill.tabId);
-    if (!tab) continue;
+    if (!tab || tab->pinned) continue;
     const BOOL hovered = (pill.tabId == self.hoveredTabId);
     const BOOL filled = tab->selected || hovered || workspace.member(tab->id) || TabHasMedia(*tab) || [self tabIsAudible:tab->id];
     NSString* title = filled ? (hovered && !tab->selected ? TabPeekLabel(*tab, YES) : TabLabel(*tab)) : @"";
-    CGFloat naturalW = filled ? TabFillWidth(title) : kCompactTabWidth;
-    naturalTotal += naturalW + spacing;
-   } else if ([view isKindOfClass:SlateTabGroupPill.class]) {
-    naturalTotal += ((SlateTabGroupPill*)view).widthConstraint.constant + spacing;
+    naturalUnpinned += filled ? TabFillWidth(title) : kCompactTabWidth;
    }
   }
 
   CGFloat scale = 1.0;
-  if (naturalTotal > availW && naturalTotal > 0) {
-   scale = availW / naturalTotal;
+  if (naturalUnpinned > availForUnpinned && naturalUnpinned > 0) {
+   scale = availForUnpinned / naturalUnpinned;
   }
 
-  CGFloat calculatedTotal = 0;
+  CGFloat calculatedTotal = totalSpacing;
   for (NSView* view in pills) {
    if ([view isKindOfClass:SlateTabPill.class]) {
     SlateTabPill* pill = (SlateTabPill*)view;
     const auto* tab = model.find(pill.tabId);
     if (!tab) continue;
+    if (tab->pinned) {
+     pill.widthConstraint.constant = kCompactTabWidth;
+     calculatedTotal += kCompactTabWidth;
+     if (pill.closeButton) pill.closeButton.hidden = YES;
+     continue;
+    }
     const BOOL hovered = (pill.tabId == self.hoveredTabId);
     const BOOL filled = tab->selected || hovered || workspace.member(tab->id) || TabHasMedia(*tab) || [self tabIsAudible:tab->id];
     NSString* title = filled ? (hovered && !tab->selected ? TabPeekLabel(*tab, YES) : TabLabel(*tab)) : @"";
     CGFloat naturalW = filled ? TabFillWidth(title) : kCompactTabWidth;
     CGFloat targetW = filled ? MAX(kCompactTabWidth, floor(naturalW * scale)) : kCompactTabWidth;
     pill.widthConstraint.constant = targetW;
-    calculatedTotal += targetW + spacing;
+    calculatedTotal += targetW;
     if (pill.closeButton) {
      pill.closeButton.hidden = !(filled && (hovered || tab->selected)) || (targetW < 45.0);
     }
    } else if ([view isKindOfClass:SlateTabGroupPill.class]) {
-    calculatedTotal += ((SlateTabGroupPill*)view).widthConstraint.constant + spacing;
+    calculatedTotal += ((SlateTabGroupPill*)view).widthConstraint.constant;
    }
   }
   self.tabStripWidth.constant = MIN(availW, MAX(36.0, calculatedTotal));
@@ -11856,6 +14452,63 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   [self.splitTabSeparatorLayers removeLastObject];
  }
  [CATransaction commit];
+ [self updateGroupTabShape];
+}
+- (void)updateGroupTabShape {
+ if(!self.tabPills || !self.tabPills.layer) return;
+ NSArray<NSView*>* views = self.tabPills.arrangedSubviews;
+ const BOOL dark = [self isDarkAppearance];
+ NSColor* chromeBg = self.window.backgroundColor
+  ?: (dark ? [NSColor colorWithCalibratedWhite:0.18 alpha:1.0] : [NSColor colorWithCalibratedWhite:0.93 alpha:1.0]);
+ const BOOL chromeDark = ColorIsDark(chromeBg);
+ NSColor* chromeInk = chromeDark ? NSColor.whiteColor : NSColor.blackColor;
+
+ [CATransaction begin];
+ [CATransaction setDisableActions:YES];
+ NSUInteger railIdx = 0;
+ NSUInteger i = 0;
+ while(i < views.count) {
+  if(![views[i] isKindOfClass:SlateTabGroupPill.class]) { ++i; continue; }
+  SlateTabGroupPill* gPill = (SlateTabGroupPill*)views[i];
+  NSString* gid = gPill.groupId;
+  NSRect runFrame = gPill.frame;
+  BOOL anyEmpty = (NSWidth(runFrame) < 1.0);
+  NSUInteger memberCount = 0;
+  NSUInteger j = i + 1;
+  while(j < views.count && [views[j] isKindOfClass:SlateTabPill.class]) {
+   SlateTabPill* tp = (SlateTabPill*)views[j];
+   if(![tp.groupId isEqualToString:gid]) break;
+   if(NSWidth(tp.frame) < 1.0) { anyEmpty = YES; break; }
+   runFrame = NSUnionRect(runFrame, tp.frame);
+   ++memberCount;
+   ++j;
+  }
+  const BOOL explicitNone = [gPill.groupColorId isEqualToString:@"none"];
+  if(!anyEmpty && memberCount > 0 && !explicitNone) {
+   if(railIdx >= self.groupTabRailLayers.count) {
+    CALayer* rail = [CALayer layer];
+    rail.zPosition = 20;
+    rail.cornerRadius = 1.0;
+    [self.tabPills.layer addSublayer:rail];
+    [self.groupTabRailLayers addObject:rail];
+   }
+   CALayer* rail = self.groupTabRailLayers[railIdx++];
+   rail.hidden = NO;
+   const CGFloat railH = 2.0;
+   const CGFloat railY = self.tabPills.isFlipped ? (NSMaxY(runFrame) - railH) : NSMinY(runFrame);
+   rail.frame = CGRectMake(NSMinX(runFrame) + 2.0, railY, MAX(0.0, NSWidth(runFrame) - 4.0), railH);
+   NSColor* railColor = gPill.groupColor
+    ? [gPill.groupColor colorWithAlphaComponent:chromeDark ? 0.88 : 0.82]
+    : [chromeInk colorWithAlphaComponent:chromeDark ? 0.28 : 0.22];
+   rail.backgroundColor = railColor.CGColor;
+  }
+  i = j;
+ }
+ while(self.groupTabRailLayers.count > railIdx) {
+  [self.groupTabRailLayers.lastObject removeFromSuperlayer];
+  [self.groupTabRailLayers removeLastObject];
+ }
+ [CATransaction commit];
 }
 - (void)paintTabStripAnimated:(BOOL)animated {
  if(![self stripRevealed]) return;
@@ -11863,7 +14516,16 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  void (^paint)(void)=^{
   for(NSView* view in self.tabPills.arrangedSubviews) {
    if([view isKindOfClass:SlateTabGroupPill.class]) {
-    [(SlateTabGroupPill*)view updateStyle];
+    SlateTabGroupPill* gPill = (SlateTabGroupPill*)view;
+    if(const auto* g = model.find_group(gPill.groupId.UTF8String ?: "")) {
+     gPill.groupTitle = Text(g->title);
+     gPill.groupColorId = Text(g->color);
+     gPill.groupColor = SlateGroupTintColor(g->color);
+     gPill.collapsed = g->collapsed;
+     gPill.tabCount = [self tabCountInGroup:gPill.groupId];
+     gPill.renaming = self.renamingGroupId.length && [self.renamingGroupId isEqualToString:gPill.groupId];
+    }
+    [gPill updateStyle];
     continue;
    }
    if(![view isKindOfClass:SlateTabPill.class]) continue;
@@ -11896,6 +14558,7 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 - (void)rebuildTabStrip {
  for(CAShapeLayer* layer in self.splitTabShapeLayers) layer.hidden=YES;
  for(CALayer* layer in self.splitTabSeparatorLayers) layer.hidden=YES;
+ for(CALayer* layer in self.groupTabRailLayers) layer.hidden=YES;
  for(NSView* view in [self.tabPills.arrangedSubviews copy]) {
   [self.tabPills removeArrangedSubview:view]; [view removeFromSuperview];
  }
@@ -11909,97 +14572,143 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  (void)bubble;
 
  std::set<TabId> placed;
+ std::set<std::string> emittedGroups;
  const BOOL regularTabs = (self.tabStyle == 1);
+ const TabId activeId = model.selected();
+ const auto activePair = workspace.pair_for(activeId);
+
+ auto appendTabPill = [&](const slate::Tab& tab, NSString* groupId, NSString* groupColorId, NSColor* groupColor, BOOL forceFilled) {
+  const BOOL filled = forceFilled || regularTabs || tab.selected || tab.id==self.hoveredTabId || workspace.member(tab.id) || TabHasMedia(tab) || [self tabIsAudible:tab.id];
+  SlateTabPill* pill=(SlateTabPill*)[self pillForTab:tab filled:filled];
+  pill.groupId=groupId;
+  pill.groupColorId=groupColorId;
+  pill.groupColor=groupColor;
+  [pill updateTabShape];
+  [self.tabPills addArrangedSubview:pill];
+  placed.insert(tab.id);
+ };
 
  // 1. Pinned tabs first
- for(TabId identifier:[self orderedIds]) {
-  const auto* tab=model.find(identifier);
-  if(tab && tab->pinned) {
-   BOOL filled=regularTabs || tab->selected || identifier==self.hoveredTabId || workspace.member(identifier) || TabHasMedia(*tab) || [self tabIsAudible:identifier];
-   SlateTabPill* pill=(SlateTabPill*)[self pillForTab:*tab filled:filled];
-   pill.groupId=nil;
-   pill.groupColor=nil;
-   [pill updateTabShape];
-   [self.tabPills addArrangedSubview:pill];
-   placed.insert(identifier);
+ for(const auto& tab:model.tabs()) {
+  if(!self.detachedTabs[@(tab.id)] && tab.pinned && !placed.contains(tab.id)) {
+   appendTabPill(tab, nil, nil, nil, NO);
   }
  }
 
- // 2. Groups
- for(const auto& group:model.groups()) {
-  std::vector<TabId> groupTabs;
-  for(const auto& tab:model.tabs()) {
-   if(!self.detachedTabs[@(tab.id)] && !placed.contains(tab.id) && tab.group_id==group.id &&
-      !(workspace.member(tab.id) && !tab.pinned)) {
-    groupTabs.push_back(tab.id);
+ // 2. Unpinned tabs & groups in-place (preserving exact tab/group order)
+ for(const auto& tab:model.tabs()) {
+  if(self.detachedTabs[@(tab.id)] || placed.contains(tab.id)) continue;
+  const auto* group = !tab.group_id.empty() ? model.find_group(tab.group_id) : nullptr;
+  if(group) {
+   if(!emittedGroups.insert(group->id).second) continue;
+   std::vector<TabId> members;
+   for(const auto& m:model.tabs()) {
+    if(!self.detachedTabs[@(m.id)] && !m.pinned && !placed.contains(m.id) && m.group_id==group->id) {
+     members.push_back(m.id);
+    }
    }
-  }
-  if(groupTabs.empty()) continue;
+   NSString* gidStr = Text(group->id);
+   NSString* colorIdStr = Text(group->color);
+   NSColor* gColor = SlateGroupTintColor(group->color);
+   SlateTabGroupPill* gPill = [[SlateTabGroupPill alloc] initWithFrame:NSMakeRect(0,0,72,kTabHeight)];
+   gPill.owner = self;
+   gPill.groupId = gidStr;
+   gPill.groupTitle = Text(group->title);
+   gPill.groupColorId = colorIdStr;
+   gPill.groupColor = gColor;
+   gPill.collapsed = group->collapsed;
+   gPill.tabCount = (NSInteger)members.size();
+   gPill.renaming = self.renamingGroupId.length && [self.renamingGroupId isEqualToString:gidStr];
+   [gPill updateStyle];
+   [self.tabPills addArrangedSubview:gPill];
 
-  NSColor* gColor = TabGroupColorForId(group.id, group.title);
-  SlateTabGroupPill* gPill = [[SlateTabGroupPill alloc] initWithFrame:NSMakeRect(0,0,70,kTabHeight)];
-  gPill.owner = self;
-  gPill.groupId = Text(group.id);
-  gPill.groupTitle = Text(group.title);
-  gPill.groupColor = gColor;
-  gPill.collapsed = group.collapsed;
-  gPill.tabCount = groupTabs.size();
-  [gPill updateStyle];
-  [self.tabPills addArrangedSubview:gPill];
-
-  if(!group.collapsed) {
-   for(TabId gid : groupTabs) {
-    const auto* tab = model.find(gid);
-    if(!tab) continue;
-    BOOL filled=regularTabs || tab->selected || gid==self.hoveredTabId || workspace.member(gid) || TabHasMedia(*tab) || [self tabIsAudible:gid];
-    SlateTabPill* pill=(SlateTabPill*)[self pillForTab:*tab filled:filled];
-    pill.groupId=Text(group.id);
-    pill.groupColor=gColor;
-    [pill updateTabShape];
-    [self.tabPills addArrangedSubview:pill];
-    placed.insert(gid);
+   if(!group->collapsed) {
+    for(TabId mid : members) {
+     if(placed.contains(mid)) continue;
+     const auto pair = workspace.pair_for(mid);
+     if(pair && model.find(pair->left) && model.find(pair->right) &&
+        !model.find(pair->left)->pinned && !model.find(pair->right)->pinned &&
+        model.find(pair->left)->group_id == group->id && model.find(pair->right)->group_id == group->id) {
+      for(TabId pid : {pair->left, pair->right}) {
+       if(const auto* pt = model.find(pid); pt && !placed.contains(pid)) {
+        appendTabPill(*pt, gidStr, colorIdStr, gColor, YES);
+       }
+      }
+      continue;
+     }
+     if(const auto* mt = model.find(mid)) {
+      appendTabPill(*mt, gidStr, colorIdStr, gColor, NO);
+     }
+    }
+   } else {
+    // Collapsed active-tab peek: keep active tab (and its visible split partner if in this group) visible beside the group pill.
+    for(TabId mid : members) {
+     const BOOL isShownActive = (mid == activeId) || (activePair && activePair->contains(mid));
+     if(isShownActive && !placed.contains(mid)) {
+      if(const auto* mt = model.find(mid)) {
+       appendTabPill(*mt, gidStr, colorIdStr, gColor, activePair && activePair->contains(mid));
+      }
+     }
+     placed.insert(mid);
+    }
    }
-  } else {
-   for(TabId gid : groupTabs) placed.insert(gid);
+   for(TabId mid : members) placed.insert(mid);
+   continue;
   }
- }
- // 3. Ungrouped unpinned tabs
- for(TabId identifier:[self orderedIds]) {
-  if(placed.contains(identifier)) continue;
-  const auto pair=workspace.pair_for(identifier);
+
+  // Ungrouped unpinned tab (or split pair)
+  const auto pair=workspace.pair_for(tab.id);
   if(pair && model.find(pair->left) && model.find(pair->right) &&
      !model.find(pair->left)->pinned && !model.find(pair->right)->pinned) {
-   for(TabId pairId : {pair->left,pair->right}) {
-    const auto* paired=model.find(pairId);
-    BOOL filled=YES;
-    SlateTabPill* pill=(SlateTabPill*)[self pillForTab:*paired filled:filled];
-    pill.groupId=nil;
-    pill.groupColor=nil;
-    [pill updateTabShape];
-    [self.tabPills addArrangedSubview:pill];
-    placed.insert(pairId);
+   for(TabId pairId : {pair->left, pair->right}) {
+    if(const auto* paired=model.find(pairId); paired && !placed.contains(pairId)) {
+     appendTabPill(*paired, nil, nil, nil, YES);
+    }
    }
    continue;
   }
-  const auto* tab=model.find(identifier);
-  if(!tab) continue;
-  BOOL filled=regularTabs || tab->selected || identifier==self.hoveredTabId || TabHasMedia(*tab) || [self tabIsAudible:identifier];
-  SlateTabPill* pill=(SlateTabPill*)[self pillForTab:*tab filled:filled];
-  pill.groupId=nil;
-  pill.groupColor=nil;
-  [pill updateTabShape];
-  [self.tabPills addArrangedSubview:pill];
-  placed.insert(identifier);
+  appendTabPill(tab, nil, nil, nil, NO);
  }
 
- // Each split pair shares one backing shape, so its tabs have no internal gap.
+ // 3. Preserve any newly-created empty group headers (e.g., while inline renaming).
+ for(const auto& group:model.groups()) {
+  if(emittedGroups.contains(group.id)) continue;
+  NSString* gidStr = Text(group.id);
+  SlateTabGroupPill* gPill = [[SlateTabGroupPill alloc] initWithFrame:NSMakeRect(0,0,72,kTabHeight)];
+  gPill.owner = self;
+  gPill.groupId = gidStr;
+  gPill.groupTitle = Text(group.title);
+  gPill.groupColorId = Text(group.color);
+  gPill.groupColor = SlateGroupTintColor(group.color);
+  gPill.collapsed = group.collapsed;
+  gPill.tabCount = 0;
+  gPill.renaming = self.renamingGroupId.length && [self.renamingGroupId isEqualToString:gidStr];
+  [gPill updateStyle];
+  [self.tabPills addArrangedSubview:gPill];
+ }
+
+ // Visual rhythm: split pairs touch cleanly (0pt), grouped items stay tight, group boundaries breathe.
  NSArray<NSView*>* stripViews=self.tabPills.arrangedSubviews;
- for(NSUInteger i=1;i<stripViews.count;++i) {
+ auto groupIdOfView = ^NSString*(NSView* v) {
+  if([v isKindOfClass:SlateTabGroupPill.class]) return ((SlateTabGroupPill*)v).groupId;
+  if([v isKindOfClass:SlateTabPill.class]) return ((SlateTabPill*)v).groupId;
+  return (NSString*)nil;
+ };
+ for(NSUInteger i=1; i<stripViews.count; ++i) {
   NSView* previous=stripViews[i-1];
   NSView* current=stripViews[i];
   if([previous isKindOfClass:SlateTabPill.class] && [current isKindOfClass:SlateTabPill.class] &&
-     workspace.same_pair(((SlateTabPill*)previous).tabId,((SlateTabPill*)current).tabId))
+     workspace.same_pair(((SlateTabPill*)previous).tabId, ((SlateTabPill*)current).tabId)) {
    [self.tabPills setCustomSpacing:0 afterView:previous];
+   continue;
+  }
+  NSString* prevG = groupIdOfView(previous);
+  NSString* curG = groupIdOfView(current);
+  if(prevG.length && curG.length && [prevG isEqualToString:curG]) {
+   [self.tabPills setCustomSpacing:(regularTabs ? 2.0 : 4.0) afterView:previous];
+  } else if(prevG.length || curG.length) {
+   [self.tabPills setCustomSpacing:(regularTabs ? 7.0 : 10.0) afterView:previous];
+  }
  }
 
  [self layoutTabPillsWithAvailableWidth:[self availableTabStripWidth]];
@@ -12046,8 +14755,20 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
    static_cast<unsigned long long>(item.id),model.closing(item.id),item.pinned,Text(item.group_id)];
  }
  for(const auto& group:model.groups()) {
-  [structure appendFormat:@"g|%@|%d|%@\n",Text(group.id),group.collapsed?1:0,Text(group.title)];
-  [stripId appendFormat:@"g|%@|%d|%@\n",Text(group.id),group.collapsed?1:0,Text(group.title)];
+  [structure appendFormat:@"g|%@|%d|%@|%@\n",Text(group.id),group.collapsed?1:0,Text(group.title),Text(group.color)];
+  [stripId appendFormat:@"g|%@|%d|%@|%@\n",Text(group.id),group.collapsed?1:0,Text(group.title),Text(group.color)];
+ }
+ if(self.renamingGroupId.length) {
+  [structure appendFormat:@"ren|%@\n",self.renamingGroupId];
+  [stripId appendFormat:@"ren|%@\n",self.renamingGroupId];
+ }
+ {
+  TabId collapsedPeekTab = 0;
+  if(const auto* sel = model.find(model.selected()); sel && !sel->group_id.empty()) {
+   if(const auto* g = model.find_group(sel->group_id); g && g->collapsed) collapsedPeekTab = sel->id;
+  }
+  [structure appendFormat:@"peek|%llu\n",static_cast<unsigned long long>(collapsedPeekTab)];
+  [stripId appendFormat:@"peek|%llu\n",static_cast<unsigned long long>(collapsedPeekTab)];
  }
  auto stripPairs=workspace.pairs();
  std::sort(stripPairs.begin(),stripPairs.end(),[](const auto& a,const auto& b){
@@ -12201,8 +14922,20 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   }
  } else if(paintChanged && [self sidebarRevealed] && ![self sidebarIconRail]) {
   const NSInteger n=self.tabList.numberOfRows;
-  if(n>0) [self.tabList reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0,(NSUInteger)n)]
-   columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+  if(n>0) {
+   NSMutableIndexSet* idxs=[NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0,(NSUInteger)n)];
+   if(self.renamingGroupId.length) {
+    const auto& curRows=[self sidebarRows];
+    for(size_t i=0;i<curRows.size() && i<(size_t)n;++i) {
+     if(curRows[i].kind==SideRow::Kind::Group && [Text(curRows[i].group) isEqualToString:self.renamingGroupId]) {
+      [idxs removeIndex:i];
+     }
+    }
+   }
+   if(idxs.count>0) {
+    [self.tabList reloadDataForRowIndexes:idxs columnIndexes:[NSIndexSet indexSetWithIndex:0]];
+   }
+  }
  }
  self.tabPaintSignature=paint;
  if(stripChanged) { self.tabStripIdentity=stripId; [self rebuildTabStrip]; }
@@ -12229,6 +14962,16 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  if(self.sidebarFoot) [self.sidebarFoot updateDoors];
  [self updateSidebarSpacePill];
  const auto id=model.selected(); const auto* tab=model.find(id);
+ if(tab) {
+  SlateChatRecordBrowsingVisit(Text(tab->title), Text(tab->url), tab->incognito);
+ }
+ if(self.chatPanel) {
+  if(tab) {
+   [self.chatPanel updateActiveTabId:tab->id title:Text(tab->title) url:Text(tab->url) favicon:[self iconForTab:*tab] incognito:tab->incognito];
+  } else {
+   [self.chatPanel updateActiveTabId:0 title:@"" url:@"" favicon:nil incognito:NO];
+  }
+ }
  const BOOL tabChanged=self.displayedTab!=id;
  NSString* splitSig=[self currentSplitSignature];
  const BOOL splitChanged=self.displayedSplitLeft!=workspace.left || self.displayedSplitRight!=workspace.right ||
@@ -12347,15 +15090,17 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
     if(item.engine) item.engine->host_geometry_changed();
    }
    item.host.hidden=NO;
-   if(item.engine) item.engine->set_occluded(NO);
+   if(item.engine) {
+    item.engine->set_occluded(NO);
+    item.engine->set_media_suspended(NO);
+   }
  if(tabChanged && identifier==id && item.engine) item.engine->focus();
   } else if(!item.host.hidden && !item.hide_scheduled) {
    item.hide_scheduled=true;
    const TabId hid=identifier;
-   const BOOL video=item.video_playing || item.audible;
    if(tabChanged && item.video_playing && item.user_started_media)
     [self requestAutoPiPForTab:hid origin:1];
-   if(!video && !item.pip_active && item.engine) item.engine->set_occluded(YES);
+   if(!item.audible && !item.pip_active && item.auto_pip_origin == 0 && item.engine) item.engine->set_occluded(YES);
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
     if(self.quitting) return;
     auto later=runtimes.find(hid);
@@ -12375,11 +15120,12 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
     if(later->second.engine && !later->second.pip_active) {
      later->second.engine->set_occluded(YES);
     }
-    // Detach inactive background tabs from the window hierarchy (matching Safari/lovesea)
-    // unless actively playing media, in PiP, or on a camera/microphone call. Removing a
-    // hidden WKWebView from the window drops IOSurface backing stores AND stops CVDisplayLink wakeups.
+    // Detach inactive background tabs from the window hierarchy unless actively
+    // playing audible media, in PiP, or on a camera/microphone call. Silent/muted
+    // autoplay feed videos (X, LinkedIn, Reddit, etc.) are suspended and detached so
+    // IOSurface backing stores, GPU decode, and CVDisplayLink wakeups drop to zero.
     BOOL keepAttached = later->second.pip_active || later->second.auto_pip_origin != 0 ||
-                        later->second.audible || later->second.video_playing;
+                        later->second.audible;
     if(!keepAttached && later->second.host) {
      if(@available(macOS 12.0, *)) {
       for(NSView* sub in later->second.host.subviews) {
@@ -12394,13 +15140,14 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
       }
      }
     }
-    if(!keepAttached && later->second.host.superview) {
-     [later->second.host removeFromSuperview];
+    if(!keepAttached) {
+     if(later->second.engine) later->second.engine->set_media_suspended(YES);
+     if(later->second.host.superview) [later->second.host removeFromSuperview];
     }
    });
   } else if(item.host.hidden && item.engine && !item.pip_active) {
    item.engine->set_occluded(YES);
-   if(item.host.superview && item.auto_pip_origin == 0 && !item.audible && !item.video_playing) {
+   if(item.auto_pip_origin == 0 && !item.audible) {
     BOOL onCall = NO;
     if(@available(macOS 12.0, *)) {
      for(NSView* sub in item.host.subviews) {
@@ -12414,7 +15161,10 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
       }
      }
     }
-    if(!onCall) [item.host removeFromSuperview];
+    if(!onCall) {
+     item.engine->set_media_suspended(YES);
+     if(item.host.superview) [item.host removeFromSuperview];
+    }
    }
   }
  }
@@ -12478,25 +15228,82 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  }
  if(interacts && model.live(model.selected())) model.note_interaction(model.selected());
 }
+static BOOL SlateAnyWebFullscreenWindowVisible(NSWindow* mainWindow) {
+ for(NSWindow* win in NSApp.windows) {
+  if(!win.isVisible || win == mainWindow) continue;
+  NSString* cls = NSStringFromClass(win.class);
+  if([cls containsString:@"FullScreen"] || [cls containsString:@"Fullscreen"]) return YES;
+ }
+ return NO;
+}
+static BOOL SlateWebViewHasNativeFullscreen(WKWebView* wv) {
+ if(!wv) return NO;
+ SEL fsStateSel = NSSelectorFromString(@"fullscreenState");
+ if([wv respondsToSelector:fsStateSel]) {
+  if(reinterpret_cast<NSInteger(*)(id, SEL)>(objc_msgSend)(wv, fsStateSel) != 0) return YES;
+ }
+ for(NSString* selName in @[@"_isInFullscreen", @"isInFullscreen", @"_hasFullScreenWindow"]) {
+  SEL s = NSSelectorFromString(selName);
+  if([wv respondsToSelector:s] && reinterpret_cast<BOOL(*)(id, SEL)>(objc_msgSend)(wv, s)) return YES;
+ }
+ return NO;
+}
 - (void)syncBrowserOcclusion {
+ const BOOL webFsWindowVisible = SlateAnyWebFullscreenWindowVisible(self.window);
  const BOOL windowVisible=self.window && !self.quitting && !self.window.miniaturized &&
-  (self.window.occlusionState & NSWindowOcclusionStateVisible)!=0;
+  ((self.window.occlusionState & NSWindowOcclusionStateVisible)!=0 || webFsWindowVisible);
+ if(self.chatPanel) [self.chatPanel setWindowOccluded:!windowVisible];
  const TabId selected=model.selected();
  for(auto& [identifier,item]:runtimes) {
   if(!item.engine) continue;
+  WKWebView* itemWeb = nil;
+  for(NSView* sub in item.host.subviews) {
+   if([sub isKindOfClass:WKWebView.class]) { itemWeb = (WKWebView*)sub; break; }
+  }
+  const BOOL webInFullscreen = item.immersed || SlateWebViewHasNativeFullscreen(itemWeb);
   if(SlateDetachedTabWindow* detached=self.detachedTabs[@(identifier)]) {
-   const BOOL visible=identifier==detached.tabId && detached.window.visible && !detached.window.miniaturized &&
-    (detached.window.occlusionState&NSWindowOcclusionStateVisible)!=0;
+   const BOOL visible=webInFullscreen || (identifier==detached.tabId && detached.window.visible && !detached.window.miniaturized &&
+    (detached.window.occlusionState&NSWindowOcclusionStateVisible)!=0);
    item.engine->set_occluded(!visible);
+   if(!visible && !item.audible && !item.pip_active) item.engine->set_media_suspended(YES);
+   else if(visible) item.engine->set_media_suspended(NO);
    continue;
   }
-  if(item.pip_active || item.auto_pip_origin != 0) { item.engine->set_occluded(NO); continue; }
-  if(!windowVisible) { item.engine->set_occluded(YES); continue; }
+  BOOL onCall = NO;
+  if(@available(macOS 12.0, *)) {
+   if(itemWeb && (itemWeb.cameraCaptureState != WKMediaCaptureStateNone ||
+                  itemWeb.microphoneCaptureState != WKMediaCaptureStateNone)) {
+    onCall = YES;
+   }
+  }
   const auto* paneTab=model.find(identifier);
   const BOOL show=(workspace.visible_for(selected) ? workspace.contains(identifier) : identifier==selected) &&
    paneTab && paneTab->url!="about:blank";
-  if(!show && item.hide_scheduled && item.video_playing) continue;
-  item.engine->set_occluded(!show);
+  const BOOL inFullscreen = webInFullscreen || (show && webFsWindowVisible);
+  const BOOL keepMedia = inFullscreen || item.pip_active || item.auto_pip_origin != 0 || item.audible || onCall;
+  if(inFullscreen || item.pip_active || item.auto_pip_origin != 0) {
+   if(item.host && item.host.hidden) item.host.hidden = NO;
+   item.engine->set_occluded(NO);
+   item.engine->set_media_suspended(NO);
+   continue;
+  }
+  if(!windowVisible) {
+   item.engine->set_occluded(YES);
+   if(!keepMedia) {
+    item.engine->set_media_suspended(YES);
+    if(item.host && !item.host.hidden) item.host.hidden = YES;
+   }
+   continue;
+  }
+  if(show) {
+   if(item.host && item.host.hidden) item.host.hidden = NO;
+   item.engine->set_occluded(NO);
+   item.engine->set_media_suspended(NO);
+   continue;
+  }
+  if(item.hide_scheduled && item.video_playing) continue;
+  item.engine->set_occluded(YES);
+  if(!keepMedia) item.engine->set_media_suspended(YES);
  }
 }
 - (void)windowDidChangeOcclusionState:(NSNotification*)notification {
@@ -12519,6 +15326,7 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  (void)sender;
  if(self.quitting) return;
  [[SlateFaviconLoader sharedLoader] trimCache];
+ if(self.chatPanel) [self.chatPanel trimMemory];
  [self syncBrowserOcclusion];
  for(auto& [identifier,item]:runtimes) if(item.engine) item.engine->trim_memory();
  slate::PurgeWebKitMemoryCaches(true);
@@ -12553,15 +15361,22 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   auto rtIt = runtimes.find(tab.id);
   if(rtIt != runtimes.end()) {
    const auto& rt = rtIt->second;
-   if(rt.audible || rt.video_playing || rt.pip_active || rt.loading) continue;
+   if(rt.audible || rt.pip_active || rt.loading) continue;
    if(rt.host) {
-    BOOL hasDownload = NO;
+    BOOL busy = NO;
     for(NSView* sub in rt.host.subviews) {
-     if([sub isKindOfClass:WKWebView.class] && [downloadingViews containsObject:(WKWebView*)sub]) {
-      hasDownload = YES; break;
+     if([sub isKindOfClass:WKWebView.class]) {
+      WKWebView* wv = (WKWebView*)sub;
+      if([downloadingViews containsObject:wv]) { busy = YES; break; }
+      if(@available(macOS 12.0, *)) {
+       if(wv.cameraCaptureState != WKMediaCaptureStateNone ||
+          wv.microphoneCaptureState != WKMediaCaptureStateNone) {
+        busy = YES; break;
+       }
+      }
      }
     }
-    if(hasDownload) continue;
+    if(busy) continue;
    }
   }
   if(now - tab.last_used >= threshold) {
@@ -12581,19 +15396,15 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 
  if(sample.pressure==slate::Pressure::Warning || sample.pressure==slate::Pressure::Critical) {
   [[SlateFaviconLoader sharedLoader] trimCache];
+  if(self.chatPanel) [self.chatPanel trimMemory];
   [self syncBrowserOcclusion];
   for(auto& [identifier,item]:runtimes) if(item.engine) item.engine->trim_memory();
   slate::PurgeWebKitMemoryCaches(true);
   slate::trim_process_memory(true);
  } else {
-  if(sample.browser_footprint_bytes > 85ULL * 1024ULL * 1024ULL) {
-   // Proactively reclaim empty malloc pages left over from background extension/filter list compiles.
-   slate::trim_process_memory(true);
-  }
-  static uint32_t normalTicks = 0;
-  if(++normalTicks % 4 == 0 && !runtimes.empty()) {
-   // Periodic 2-minute sweep: flush dead WebCore decoded resources & run JSC GC in WebContent.
-   slate::PurgeWebKitMemoryCaches(true);
+  if([NSApp isActive] && sample.browser_footprint_bytes > 180ULL * 1024ULL * 1024ULL) {
+   // Reclaim empty malloc pages only when active and above 180 MB; avoid waking idle WebContent processes.
+   slate::trim_process_memory(false);
   }
  }
  [self sleepIdleTabsIfNeeded:sample.pressure];
@@ -12619,21 +15430,8 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   catch(const std::exception&) {}
  }
  if(self.spacesManager && self.spacesManager.currentSpaceId) {
-  NSMutableArray* currentParked = [NSMutableArray array];
-  for(const auto& t : model.tabs()) {
-   if(t.incognito) continue;
-   NSMutableDictionary* d = [NSMutableDictionary dictionary];
-   d[@"id"] = @(t.id);
-   d[@"url"] = Text(t.url);
-   d[@"title"] = Text(t.title);
-   d[@"pinned"] = @(t.pinned);
-   d[@"protected"] = @(t.protected_content);
-   d[@"selected"] = @(t.selected);
-  d[@"zoom"] = @(t.zoom_percent);
-   if(!t.group_id.empty()) d[@"group"] = Text(t.group_id);
-   [currentParked addObject:d];
-  }
-  self.spacesManager.parkedTabs[self.spacesManager.currentSpaceId] = currentParked;
+  self.spacesManager.parkedTabs[self.spacesManager.currentSpaceId] = [self serializedCurrentSpaceTabs];
+  self.spacesManager.parkedGroups[self.spacesManager.currentSpaceId] = [self serializedCurrentSpaceGroups];
   [self.spacesManager saveSpaces];
  }
 }
@@ -13159,6 +15957,18 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   [self exitNativePiPForTab:identifier];
  }
  const TabId previous=model.selected();
+ // Launch automatic PiP on the outgoing playing tab immediately before layout/focus work so PiP feels instant.
+ if(previous && previous!=identifier && !self.splitInstalling) {
+  const BOOL staysVisible = workspace.visible_for(identifier) && workspace.contains(previous);
+  if(!staysVisible) {
+   auto prevIt=runtimes.find(previous);
+   if(prevIt!=runtimes.end() && prevIt->second.video_playing && prevIt->second.user_started_media &&
+      !prevIt->second.pip_active && !prevIt->second.suppress_auto_pip) {
+    [self requestAutoPiPForTab:previous origin:1];
+   }
+  }
+ }
+ if(previous!=identifier && self.pendingAdoptedTab!=identifier) [self dismissPeekIfActive];
  if(previous!=identifier && !self.splitInstalling) [self rememberSwitcherTab:previous];
  if(!model.select(identifier)) { [self scheduleRefresh]; return; }
  if(!self.splitInstalling) workspace.select(identifier);
@@ -13321,7 +16131,7 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   // pip_changed reflects WebKit's actual native presentation state, including
   // PiP entered through the site player or Slate's toolbar button.
   events.pip_changed=[weakSelf,identifier](bool active) {
-   dispatch_async(dispatch_get_main_queue(), ^{
+   dispatch_block_t apply = ^{
     auto it=runtimes.find(identifier);
     if(it==runtimes.end()) return;
     if(it->second.pip_active==active) { [weakSelf presentWorkspacePages]; return; }
@@ -13345,6 +16155,15 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
     [weakSelf presentWorkspacePages];
     [weakSelf scheduleRefresh];
     if(identifier==model.selected()) [weakSelf updatePipButtonState];
+   };
+   if([NSThread isMainThread]) apply();
+   else dispatch_async(dispatch_get_main_queue(), apply);
+  };
+  events.history_page_message=[weakSelf,identifier](std::string op, std::string payloadJson) {
+   NSString* opStr = Text(op);
+   NSString* jsonStr = Text(payloadJson);
+   dispatch_async(dispatch_get_main_queue(), ^{
+    [weakSelf handleHistoryPageMessage:opStr payload:jsonStr forTab:identifier];
    });
   };
   events.loading_changed=[weakSelf,identifier](bool loading, double progress) {
@@ -13508,11 +16327,47 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   };
   events.fullscreen_changed=[weakSelf,identifier](bool on) {
    dispatch_async(dispatch_get_main_queue(), ^{
+    SlateDelegate* s = weakSelf;
     auto it=runtimes.find(identifier);
     if(it!=runtimes.end()) {
      it->second.immersed=on;
+     if(on) {
+      if(it->second.host && it->second.host.hidden) it->second.host.hidden = NO;
+      if(it->second.engine) {
+       it->second.engine->set_occluded(NO);
+       it->second.engine->set_media_suspended(NO);
+       it->second.engine->set_app_active(true);
+      }
+     } else if(s) {
+      [s syncBrowserOcclusion];
+     }
     }
    });
+  };
+  events.peek_link_requested=[weakSelf,identifier](std::string peekUrl, double sx, double sy) {
+   dispatch_async(dispatch_get_main_queue(), ^{
+    [weakSelf openPeekForURL:Text(peekUrl) atScreenPoint:NSMakePoint(sx, sy) sourceTab:identifier];
+   });
+  };
+  events.split_link_requested=[weakSelf,identifier](std::string splitUrl) {
+   dispatch_async(dispatch_get_main_queue(), ^{
+    [weakSelf openSplitForURL:Text(splitUrl) sourceTab:identifier];
+   });
+  };
+  events.should_peek_external_link=[weakSelf,identifier](std::string targetUrl, std::string sourceUrl) -> bool {
+   SlateDelegate* s = weakSelf;
+   if(!s) return false;
+   NSNumber* pref = [NSUserDefaults.standardUserDefaults objectForKey:@"SlatePeekPinnedExternalLinksEnabled"];
+   if(pref && !pref.boolValue) return false;
+   const auto* t = model.find(identifier);
+   if(!t || !t->pinned) return false;
+   NSString* srcHost = [NSURL URLWithString:Text(sourceUrl)].host.lowercaseString ?: @"";
+   NSString* dstHost = [NSURL URLWithString:Text(targetUrl)].host.lowercaseString ?: @"";
+   if(!srcHost.length || !dstHost.length) return false;
+   auto stripWww = [](NSString* h) -> NSString* {
+    return [h hasPrefix:@"www."] ? [h substringFromIndex:4] : h;
+   };
+   return ![stripWww(srcHost) isEqualToString:stripWww(dstHost)];
   };
   const auto* current_tab=model.find(identifier);
   const auto url=current_tab ? current_tab->url : "about:blank";
@@ -13520,7 +16375,15 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   SlateSpace* curSpace=[self.spacesManager currentSpace];
   WKWebsiteDataStore* store=[self.spacesManager dataStoreForSpace:curSpace];
   WKWebViewConfiguration* popupConfiguration=self.pendingPopupTab==identifier ? self.pendingPopupConfiguration : nil;
-  auto engine=slate::make_webkit_engine((__bridge void*)runtimes.at(identifier).host,std::move(events),url,shields.get(),incog,(__bridge void*)store,(__bridge void*)popupConfiguration);
+  std::unique_ptr<slate::BrowserEngine> engine;
+  if(self.pendingAdoptedTab == identifier && self.pendingAdoptedWebView) {
+   WKWebView* adopted = self.pendingAdoptedWebView;
+   self.pendingAdoptedWebView = nil;
+   self.pendingAdoptedTab = 0;
+   engine = slate::adopt_webkit_engine((__bridge void*)runtimes.at(identifier).host, (__bridge void*)adopted, std::move(events), shields.get(), incog);
+  } else {
+   engine = slate::make_webkit_engine((__bridge void*)runtimes.at(identifier).host, std::move(events), url, shields.get(), incog, (__bridge void*)store, (__bridge void*)popupConfiguration);
+  }
   if(engine) { runtimes.at(identifier).engine=std::move(engine); model.opened(identifier); }
   else { [runtimes.at(identifier).host removeFromSuperview]; runtimes.erase(identifier); NSBeep(); }
  }
@@ -13568,7 +16431,15 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   const TabId mainSelection=model.selected();
   if(!destination) [self rememberSwitcherTab:mainSelection];
   const TabId identifier=model.add(initial,incognito);
-  if(destination) { model.select(mainSelection); self.detachedTabs[@(identifier)]=destination; [destination.tabIds addObject:@(identifier)]; }
+  if(destination) {
+   model.select(mainSelection);
+   self.detachedTabs[@(identifier)]=destination;
+   [destination.tabIds addObject:@(identifier)];
+  } else if(const auto* src=model.find(sourceTab); src && !src->group_id.empty()) {
+   const std::string srcGroup=src->group_id;
+   model.set_tab_group(identifier, srcGroup);
+   model.place_group_contiguous(srcGroup);
+  }
   self.pendingPopupTab=identifier;
   self.pendingPopupConfiguration=configuration;
   if(destination) [destination selectTab:identifier]; else [self activateTab:identifier];
@@ -13597,6 +16468,402 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 }
 - (void)openUrl:(NSString*)url {
  [self openUrl:url incognito:NO];
+}
+- (void)dismissPeekIfActive {
+ if(self.peekStage && self.peekStage.isActive) {
+  [self.peekStage dismissAnimated:NO];
+ }
+}
+- (void)ensurePeekStage {
+ if(self.peekStage || !self.stage) return;
+ SlatePeekStage* stage = [[SlatePeekStage alloc] initWithFrame:self.stage.bounds];
+ stage.translatesAutoresizingMaskIntoConstraints = YES;
+ stage.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+ stage.plateCornerRadius = kPlateRadius;
+ [self.stage addSubview:stage positioned:NSWindowAbove relativeTo:nil];
+ __weak SlateDelegate* weakSelf = self;
+ stage.onClosed = ^{
+  SlateDelegate* s = weakSelf;
+  if(!s || s.quitting) return;
+  const TabId active = model.selected();
+  if(auto it = runtimes.find(active); it != runtimes.end() && it->second.engine) {
+   it->second.engine->focus();
+  }
+ };
+ stage.onPromoteToTab = ^(WKWebView* webView, NSString* url, NSString* title, BOOL openInSplit) {
+  SlateDelegate* s = weakSelf;
+  if(!s || s.quitting || !webView) return;
+  const TabId sourceTab = s.peekStage.sourceTabId;
+  const BOOL incog = s.peekStage.sourceIncognito;
+  try {
+   [s rememberSwitcherTab:model.selected()];
+   const auto* srcBeforeAdd = sourceTab ? model.find(sourceTab) : nullptr;
+   const std::string srcGroup = srcBeforeAdd ? srcBeforeAdd->group_id : "";
+   const TabId newId = model.add(url.UTF8String ?: "about:blank", incog);
+   if(title.length) model.update(newId, {}, title.UTF8String);
+   if(!srcGroup.empty()) {
+    model.set_tab_group(newId, srcGroup);
+    model.place_group_contiguous(srcGroup);
+   }
+   s.pendingAdoptedTab = newId;
+   s.pendingAdoptedWebView = webView;
+   if(openInSplit && sourceTab && model.find(sourceTab) && !model.closing(sourceTab)) {
+    BOOL splitOk = NO;
+    if(workspace.member(sourceTab) && !workspace.is_full()) {
+     splitOk = [s addTabToActiveSplit:newId neighbour:sourceTab before:NO];
+    } else if(!workspace.member(sourceTab)) {
+     splitOk = [s openSplitWithTab:newId side:slate::SplitSide::Right base:sourceTab];
+    }
+    if(!splitOk) [s activateTab:newId];
+   } else {
+    [s activateTab:newId];
+   }
+   s.pendingAdoptedTab = 0;
+   s.pendingAdoptedWebView = nil;
+   [s refresh];
+   [s scheduleSave];
+  } catch(const std::exception&) {
+   s.pendingAdoptedTab = 0;
+   s.pendingAdoptedWebView = nil;
+   NSBeep();
+  }
+ };
+ stage.onOpenNewTab = ^(NSString* url, BOOL incog) {
+  [weakSelf openUrl:url incognito:incog];
+ };
+ self.peekStage = stage;
+}
+- (void)openSplitForURL:(NSString*)url sourceTab:(TabId)sourceTab {
+ if(self.quitting || !url.length) return;
+ try {
+  const auto* src = model.find(sourceTab);
+  const BOOL incog = src ? src->incognito : NO;
+  const std::string srcGroup = src ? src->group_id : "";
+  const TabId newId = model.add(url.UTF8String ?: "about:blank", incog);
+  if(!srcGroup.empty()) {
+   model.set_tab_group(newId, srcGroup);
+   model.place_group_contiguous(srcGroup);
+  }
+  BOOL splitOk = NO;
+  if(src && !model.closing(sourceTab)) {
+   if(workspace.member(sourceTab) && !workspace.is_full()) {
+    splitOk = [self addTabToActiveSplit:newId neighbour:sourceTab before:NO];
+   } else if(!workspace.member(sourceTab)) {
+    splitOk = [self openSplitWithTab:newId side:slate::SplitSide::Right base:sourceTab];
+   }
+  }
+  if(!splitOk) [self activateTab:newId];
+  [self refresh];
+  [self scheduleSave];
+ } catch(const std::exception&) { NSBeep(); }
+}
+- (void)openPeekForURL:(NSString*)url atScreenPoint:(NSPoint)screenPt sourceTab:(TabId)sourceTab {
+ if(self.quitting || !url.length || !self.stage || !self.content) return;
+ NSURL* parsed = [NSURL URLWithString:url];
+ NSString* scheme = parsed.scheme.lowercaseString;
+ if(![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return;
+
+ [self ensurePeekStage];
+ if(!self.peekStage) return;
+
+ // Ensure Peek sits at the very top of self.stage above content, toolbar, bookmarks bar, and find bar.
+ [self.stage layoutSubtreeIfNeeded];
+ self.peekStage.frame = self.stage.bounds;
+ [self.stage addSubview:self.peekStage positioned:NSWindowAbove relativeTo:nil];
+
+ // Compute exact page top offset inside self.stage (toolbar + optional bookmarks bar).
+ const NSRect contentInStage = [self.stage convertRect:self.content.bounds fromView:self.content];
+ const CGFloat stageH = NSHeight(self.stage.bounds);
+ const CGFloat topOffset = self.stage.isFlipped
+  ? NSMinY(contentInStage)
+  : MAX(0.0, stageH - NSMaxY(contentInStage));
+ self.peekStage.contentTopOffset = topOffset;
+
+ const BOOL isFs = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+ self.peekStage.plateCornerRadius = isFs ? 8.0 : kPlateRadius;
+ self.peekStage.chromeAccentColor = [SlateSpacesManager swatchColorForAccentId:[self effectiveAccentId] hex:[self effectiveAccentHex]];
+
+ // Convert click screen point into peekStage's flipped coordinates.
+ const NSPoint winPt = [self.window convertPointFromScreen:screenPt];
+ const NSPoint stagePt = [self.peekStage convertPoint:winPt fromView:nil];
+ const BOOL hasPoint = NSPointInRect(stagePt, self.peekStage.bounds);
+
+ const auto* srcTab = model.find(sourceTab);
+ const BOOL incog = srcTab ? srcTab->incognito : NO;
+ SlateSpace* curSpace = [self.spacesManager currentSpace];
+ WKWebsiteDataStore* store = [self.spacesManager dataStoreForSpace:curSpace];
+ void* rawWeb = slate::create_peek_webview((__bridge void*)store, incog, shields.get(), url.UTF8String ?: "");
+ WKWebView* peekWeb = (__bridge_transfer WKWebView*)rawWeb;
+ if(!peekWeb) return;
+
+ const BOOL splitFull = workspace.is_full();
+ [self.peekStage presentWebView:peekWeb
+                            url:url
+                  atStagePoint:stagePt
+                hasSourcePoint:hasPoint
+                   sourceTabId:sourceTab
+                     incognito:incog
+                      splitFull:splitFull];
+}
+- (void)extractContextFromTabId:(TabId)tabId
+                     completion:(void(^)(SlateChatPageContext* ctx))completion {
+ if(!completion) return;
+ const auto* tab = model.find(tabId);
+ WKWebView* web = [self webViewForTab:tabId];
+ NSString* liveTitle = web.title.length ? web.title : (tab && !tab->title.empty() ? Text(tab->title) : @"");
+ NSString* liveUrl = web.URL.absoluteString.length ? web.URL.absoluteString : (tab && !tab->url.empty() ? Text(tab->url) : @"");
+ const BOOL incognito = tab ? tab->incognito : NO;
+ if(!web || !liveUrl.length || [liveUrl isEqualToString:@"about:blank"]) {
+  completion(SlateChatBuildSanitizedContext(tabId, nil, liveTitle, liveUrl, incognito));
+  return;
+ }
+ NSString* extractJs = SlateChatPageExtractionJS();
+ auto deliver = ^(id result) {
+  NSDictionary* dict = [result isKindOfClass:NSDictionary.class] ? (NSDictionary*)result : nil;
+  completion(SlateChatBuildSanitizedContext(tabId, dict, liveTitle, liveUrl, incognito));
+ };
+ if(@available(macOS 11.0, *)) {
+  [web callAsyncJavaScript:extractJs arguments:nil inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:^(id result, NSError* error) {
+   if(!error && [result isKindOfClass:NSDictionary.class]) {
+    deliver(result);
+    return;
+   }
+   // Resilient sync fallback so page context never silently drops if async JS errors on a restricted page
+   NSString* fallbackJs = @"({ title: document.title || '', url: location.href || '', selection: (window.getSelection ? window.getSelection().toString() : ''), bodyMarkdown: (document.body ? (document.body.innerText || '').slice(0, 20000) : ''), viewportExcerpt: '', transcript: '', hasSensitiveFields: false })";
+   [web evaluateJavaScript:fallbackJs inFrame:nil inContentWorld:[WKContentWorld defaultClientWorld] completionHandler:^(id fbRes, NSError* fbErr) {
+    (void)fbErr;
+    deliver(fbRes);
+   }];
+  }];
+ } else {
+  [web evaluateJavaScript:extractJs completionHandler:^(id result, NSError* error) {
+   (void)error;
+   deliver(result);
+  }];
+ }
+}
+- (void)askChatGPTFromPage:(NSNotification*)note {
+ (void)note;
+ if(self.quitting) return;
+ [self ensureChatPanel];
+ if(!self.chatPanel) return;
+ const BOOL wasOpen = self.chatPanelOpen;
+ if(!wasOpen) {
+  [self toggleChatPanel:nil];
+ }
+ const double delay = wasOpen ? 0.05 : 0.35;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+  if(self.chatPanelOpen && self.chatPanel) {
+   [self.chatPanel attachActiveSelectionOrPage];
+  }
+ });
+}
+- (void)ensureChatPanel {
+ if(self.chatPanel || !self.window || !self.window.contentView || !self.chromePlate) return;
+ NSView* root = self.window.contentView;
+ const CGFloat initialW = MIN(MAX(self.chatPanelWidth > 0 ? self.chatPanelWidth : 400.0, 320.0), 620.0);
+ SlateChatPanel* panel = [[SlateChatPanel alloc] initWithFrame:NSMakeRect(0, 0, initialW, NSHeight(self.chromePlate.bounds))];
+ panel.translatesAutoresizingMaskIntoConstraints = NO;
+ panel.barColor = self.barColor;
+ panel.spaceSurfaceColor = self.window.backgroundColor;
+ panel.chromeAccentColor = [SlateSpacesManager swatchColorForAccentId:[self effectiveAccentId] hex:[self effectiveAccentHex]];
+ const BOOL isFs = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+ panel.plateCornerRadius = isFs ? 8.0 : kPlateRadius;
+ [root addSubview:panel positioned:NSWindowAbove relativeTo:self.chromePlate];
+
+ const CGFloat initialInset = isFs ? 5.0 : kPlateInset;
+ self.chatPanelWidthConstraint = [panel.widthAnchor constraintEqualToConstant:initialW];
+ self.chatPanelTrailingConstraint = [panel.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:(initialW + initialInset + 12.0)];
+ panel.alphaValue = 0.0;
+ [NSLayoutConstraint activateConstraints:@[
+  self.chatPanelWidthConstraint,
+  self.chatPanelTrailingConstraint,
+  [panel.topAnchor constraintEqualToAnchor:self.chromePlate.topAnchor],
+  [panel.bottomAnchor constraintEqualToAnchor:self.chromePlate.bottomAnchor]
+ ]];
+
+ __weak SlateDelegate* weakSelf = self;
+ panel.dataStoreProvider = ^WKWebsiteDataStore* {
+  SlateDelegate* s = weakSelf;
+  if(!s) return [WKWebsiteDataStore defaultDataStore];
+  SlateSpace* cur = [s.spacesManager currentSpace];
+  return [s.spacesManager dataStoreForSpace:cur] ?: [WKWebsiteDataStore defaultDataStore];
+ };
+ panel.onWidthDragged = ^(CGFloat newWidth) {
+  SlateDelegate* s = weakSelf;
+  if(!s || !s.chatPanelOpen) return;
+  const CGFloat maxW = MAX(320.0, floor(NSWidth(s.window.contentView.bounds) * 0.45));
+  s.chatPanelWidth = MIN(MAX(newWidth, 320.0), MIN(620.0, maxW));
+  [s applyTabLayout:NO];
+ };
+ panel.onWidthDragEnded = ^(CGFloat finalWidth) {
+  SlateDelegate* s = weakSelf;
+  if(!s) return;
+  const CGFloat clamped = MIN(MAX(finalWidth, 320.0), 620.0);
+  s.chatPanelWidth = clamped;
+  [NSUserDefaults.standardUserDefaults setDouble:clamped forKey:@"SlateChatPanelWidth"];
+  [s applyTabLayout:NO];
+ };
+ panel.onRequestClose = ^{
+  SlateDelegate* s = weakSelf;
+  if(s && s.chatPanelOpen) [s toggleChatPanel:nil];
+ };
+ panel.onOpenInNewTab = ^(NSString* url) {
+  SlateDelegate* s = weakSelf;
+  if(s && url.length) [s openUrl:url incognito:NO];
+ };
+ panel.onExtractActivePage = ^(void(^completion)(SlateChatPageContext*)) {
+  SlateDelegate* s = weakSelf;
+  if(!s) { if(completion) completion(nil); return; }
+  [s extractContextFromTabId:[s activeBrowserTab] completion:completion];
+ };
+ panel.onExtractTabById = ^(uint64_t tabId, void(^completion)(SlateChatPageContext*)) {
+  SlateDelegate* s = weakSelf;
+  if(!s) { if(completion) completion(nil); return; }
+  [s extractContextFromTabId:tabId completion:completion];
+ };
+ panel.openTabsProvider = ^NSArray<SlateChatTabInfo*>* {
+  SlateDelegate* s = weakSelf;
+  if(!s) return @[];
+  NSMutableArray<SlateChatTabInfo*>* list = [NSMutableArray array];
+  const TabId activeId = [s activeBrowserTab];
+  for(const auto& tab : model.tabs()) {
+   // Never expose private/incognito, internal, local-IP, banking, auth, or vault pages in shared tab lists.
+   if(tab.incognito || tab.url == "about:blank" || tab.url == "about:blank#popup") continue;
+   NSString* rawUrl = Text(tab.url);
+   if(!([rawUrl hasPrefix:@"http://"] || [rawUrl hasPrefix:@"https://"])) continue;
+   if(SlateChatIsSensitiveURL(rawUrl, nil)) continue;
+   SlateChatTabInfo* info = [[SlateChatTabInfo alloc] init];
+   info.tabId = tab.id;
+   info.title = !tab.title.empty() ? Text(tab.title) : SlateChatSanitizeURL(rawUrl);
+   info.url = SlateChatSanitizeURL(rawUrl);
+   info.selected = (tab.id == activeId);
+   info.inSplit = workspace.visible_for(activeId) && workspace.contains(tab.id);
+   info.loaded = model.live(tab.id);
+   [list addObject:info];
+  }
+  return list;
+ };
+ panel.onCaptureActiveScreenshot = ^(void(^completion)(NSData*, NSString*, NSString*)) {
+  SlateDelegate* s = weakSelf;
+  if(!s) { if(completion) completion(nil, nil, nil); return; }
+  const TabId activeId = [s activeBrowserTab];
+  const auto* tab = model.find(activeId);
+  NSString* title = tab && !tab->title.empty() ? Text(tab->title) : @"";
+  NSString* url = tab && !tab->url.empty() ? Text(tab->url) : @"";
+  WKWebView* web = [s webViewForTab:activeId];
+  if(!web || NSWidth(web.bounds) < 10 || NSHeight(web.bounds) < 10) {
+   if(completion) completion(nil, title, url);
+   return;
+  }
+  WKSnapshotConfiguration* cfg = [[WKSnapshotConfiguration alloc] init];
+  cfg.snapshotWidth = @(MIN(960, (int)NSWidth(web.bounds)));
+  [web takeSnapshotWithConfiguration:cfg completionHandler:^(NSImage* image, NSError* error) {
+   if(!image || error) {
+    if(completion) completion(nil, title, url);
+    return;
+   }
+   NSData* tiff = [image TIFFRepresentation];
+   NSBitmapImageRep* rep = tiff ? [NSBitmapImageRep imageRepWithData:tiff] : nil;
+   NSData* imgData = rep ? [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:@{ NSImageCompressionFactor: @0.82 }] : nil;
+   if(!imgData.length && rep) imgData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+   if(completion) completion(imgData, title, url);
+  }];
+ };
+
+ self.chatPanel = panel;
+ if(const auto* curTab = model.find([self activeBrowserTab])) {
+  [panel updateActiveTabId:curTab->id title:Text(curTab->title) url:Text(curTab->url) favicon:[self iconForTab:*curTab] incognito:curTab->incognito];
+ }
+ [self applyPlateChrome];
+ [panel updateChromeAppearance];
+}
+- (IBAction)toggleChatPanel:(id)sender {
+ (void)sender;
+ if(self.quitting) return;
+ [self ensureChatPanel];
+ if(!self.chatPanel || !self.window || !self.window.contentView) return;
+
+ self.chatPanelOpen = !self.chatPanelOpen;
+ const BOOL opening = self.chatPanelOpen;
+ self.chatPanelMenuItem.state = opening ? NSControlStateValueOn : NSControlStateValueOff;
+ if(opening) {
+  if(const auto* curTab = model.find([self activeBrowserTab])) {
+   WKWebView* curWeb = [self webViewForTab:curTab->id];
+   NSString* curTitle = curWeb.title.length ? curWeb.title : Text(curTab->title);
+   NSString* curUrl = curWeb.URL.absoluteString.length ? curWeb.URL.absoluteString : Text(curTab->url);
+   [self.chatPanel updateActiveTabId:curTab->id title:curTitle url:curUrl favicon:[self iconForTab:*curTab] incognito:curTab->incognito];
+  }
+ }
+ [self applyPlateChrome];
+ [self applyChromeInk];
+
+ const BOOL isFs = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+ const CGFloat inset = isFs ? 5.0 : kPlateInset;
+ const CGFloat chatGap = 8.0;
+ const CGFloat maxChatW = MAX(320.0, floor(NSWidth(self.window.contentView.bounds) * 0.45));
+ const CGFloat effectiveChatW = MIN(MAX(self.chatPanelWidth > 0 ? self.chatPanelWidth : 400.0, 320.0), MIN(620.0, maxChatW));
+ const CGFloat offscreenTrailing = effectiveChatW + inset + 12.0;
+
+ self.chatPanel.plateCornerRadius = isFs ? 8.0 : kPlateRadius;
+ self.chatPanelWidthConstraint.constant = effectiveChatW;
+ [self.chatPanel updateChromeAppearance];
+
+ const BOOL reduceMotion = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+ const NSUInteger gen = ++self.chatPanelAnimGen;
+
+ if(reduceMotion) {
+  self.chatPanelAnimating = NO;
+  [self.chatPanel setPanelOpen:opening];
+  self.chatPanel.alphaValue = opening ? 1.0 : 0.0;
+  self.plateTrailing.constant = opening ? -(inset + effectiveChatW + chatGap) : -inset;
+  self.chatPanelTrailingConstraint.constant = opening ? -inset : offscreenTrailing;
+  [self.window.contentView layoutSubtreeIfNeeded];
+  if(opening) {
+   [self.chatPanel focusComposer];
+  } else {
+   const TabId active = [self activeBrowserTab];
+   if(auto it = runtimes.find(active); it != runtimes.end() && it->second.engine) it->second.engine->focus();
+  }
+  return;
+ }
+
+ self.chatPanelAnimating = YES;
+ if(opening && self.chatPanel.hidden) {
+  self.chatPanelTrailingConstraint.constant = offscreenTrailing;
+  self.chatPanel.alphaValue = 0.0;
+  [self.chatPanel setPanelOpen:YES];
+  [self.window.contentView layoutSubtreeIfNeeded];
+ } else if(opening) {
+  [self.chatPanel setPanelOpen:YES];
+ }
+
+ __weak SlateDelegate* weakSelf = self;
+ [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+  ctx.duration = opening ? 0.34 : 0.25;
+  ctx.timingFunction = opening
+   ? [CAMediaTimingFunction functionWithControlPoints:0.19f :1.0f :0.22f :1.0f]
+   : [CAMediaTimingFunction functionWithControlPoints:0.25f :0.92f :0.32f :1.0f];
+  ctx.allowsImplicitAnimation = YES;
+  self.plateTrailing.animator.constant = opening ? -(inset + effectiveChatW + chatGap) : -inset;
+  self.chatPanelTrailingConstraint.animator.constant = opening ? -inset : offscreenTrailing;
+  self.chatPanel.animator.alphaValue = opening ? 1.0 : 0.0;
+  [self.window.contentView layoutSubtreeIfNeeded];
+ } completionHandler:^{
+  SlateDelegate* s = weakSelf;
+  if(!s || s.chatPanelAnimGen != gen) return;
+  s.chatPanelAnimating = NO;
+  [s applyPlateChrome];
+  if(s.chatPanelOpen) {
+   [s.chatPanel focusComposer];
+  } else {
+   [s.chatPanel setPanelOpen:NO];
+   const TabId active = [s activeBrowserTab];
+   if(auto it = runtimes.find(active); it != runtimes.end() && it->second.engine) {
+    it->second.engine->focus();
+   }
+  }
+ }];
 }
 - (BOOL)loadCredentialsWhenRequested {
  if(credentials) return YES;
@@ -13852,6 +17119,9 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  for(NSString* key in [self.omniboxDrafts.allKeys copy]) if([key hasSuffix:suffix]) [self.omniboxDrafts removeObjectForKey:key];
  SlateDetachedTabWindow* detached=self.detachedTabs[@(identifier)];
  const auto closeReason=model.close_reason(identifier);
+ if(self.chatPanel && closeReason!=slate::CloseReason::Discard) {
+  [self.chatPanel discardSessionForTabId:identifier];
+ }
  if(detached && closeReason!=slate::CloseReason::Discard) {
   [self.detachedTabs removeObjectForKey:@(identifier)];
   [detached removeTab:identifier];
@@ -14031,6 +17301,7 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  return YES;
 }
 - (void)applicationWillTerminate:(NSNotification *)notification {
+ [self.chatPanel teardown];
  [self saveSession];
  [self persistUiPrefs];
 }
@@ -14219,6 +17490,8 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  [self.suggestTask cancel]; self.suggestTask=nil;
  [[SlateSearchServices shared] stop];
  self.engineWords=@[];
+ self.omniboxCompletion=@"";
+ self.pendingRemoteWords=nil; self.pendingRemoteQuery=nil; self.pendingRemoteField=nil; self.pendingRemoteCard=nil;
  self.suggestions=@[];
  self.suggestHighlight=-1;
  for(NSView* row in [self.suggestStack.arrangedSubviews copy]) {
@@ -14284,6 +17557,9 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  const TabId current=[self activeBrowserTab];
  const auto* context=model.find(current);
  BOOL privateTab=context && context->incognito;
+ NSString* profile=self.spacesManager.currentSpaceId ?: @"default";
+ self.omniboxCompletion=@"";
+
  if(self.summoning) {
   std::vector<const slate::Tab*> tabs;
   for(const auto& tab:model.tabs()) if(tab.id!=current && tab.incognito==privateTab && tab.url!="about:blank" && !tab.url.empty()) {
@@ -14293,49 +17569,160 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   std::stable_sort(tabs.begin(),tabs.end(),[](const auto* a,const auto* b){ return a->last_used>b->last_used; });
   for(const auto* tab:tabs) {
    [items addObject:[SlateSuggestion open:TabLabel(*tab) subtitle:[SlateSearchServices editable:Text(tab->url)] query:Text(tab->url) tabId:tab->id]];
-   if(items.count>=(query.length ? 3 : 6)) break;
+   if(items.count>=(query.length ? 5 : 8)) break;
   }
   return items;
  }
- if(self.activeSearchCard.searchSite) {
-  if(query.length) {
-   NSDictionary* target=[SlateSearchServices resolve:query committed:NO siteTemplate:self.activeSearchCard.searchSite[@"template"]];
-   if(target[@"url"]) [items addObject:[SlateSuggestion offer:@{@"key":query,@"title":self.activeSearchCard.searchSite[@"name"],@"url":target[@"url"],@"kind":@"search"}]];
-  }
-  return items;
- }
+
  NSMutableArray* kept=[NSMutableArray array];
  if(query.length) CollectOmniboxBookmarks([SlateBookmarks sharedStore].roots,query,kept);
+
  NSMutableArray* imported=[NSMutableArray array];
- if(!privateTab && query.length && [self.importedHistorySpace isEqual:self.spacesManager.currentSpaceId ?: @"default"]) for(const auto& entry:importedHistory) {
+ if(!privateTab && query.length && [self.importedHistorySpace isEqual:profile]) for(const auto& entry:importedHistory) {
   NSString* url=Text(entry.url); NSString* title=Text(entry.title);
   if([url rangeOfString:query options:NSCaseInsensitiveSearch].location!=NSNotFound || [title rangeOfString:query options:NSCaseInsensitiveSearch].location!=NSNotFound)
    [imported addObject:@{@"url":url,@"title":title}];
-  if(imported.count>=30) break;
+  if(imported.count>=40) break;
  }
- NSArray* offers=[SlateOmniboxServices offersFor:query bookmarks:kept imported:imported profile:self.spacesManager.currentSpaceId ?: @"default" privateTab:privateTab];
- NSDictionary* site=[[SlateSearchServices shared] siteFor:query profile:self.spacesManager.currentSpaceId ?: @"default" privateTab:privateTab];
- self.activeSearchCard.suggestedSite=site;
- if(site) {
-  SlateSuggestion* row=[SlateSuggestion search:[@"Search " stringByAppendingString:site[@"name"]] query:query];
-  row.kind=SlateSuggestionKindSite; row.site=site;
-  [items addObject:row];
+
+ NSMutableArray* openTabs=[NSMutableArray array];
+ for(const auto& tab:model.tabs()) {
+  if(tab.id==current || tab.incognito!=privateTab || tab.url=="about:blank" || tab.url.empty()) continue;
+  [openTabs addObject:@{
+   @"id":[NSString stringWithFormat:@"%llu",(unsigned long long)tab.id],
+   @"title":TabLabel(tab),
+   @"url":Text(tab.url)
+  }];
  }
- for(NSDictionary* offer in offers) [items addObject:[SlateSuggestion offer:offer]];
- if(!privateTab && self.engineWordsTab==current && [self.engineWordsProfile isEqual:self.spacesManager.currentSpaceId ?: @"default"] && [SlateSearchServices permitsSuggestions:query privateTab:NO siteActive:NO]) {
-  NSMutableSet* seen=[NSMutableSet set]; for(SlateSuggestion* item in items) [seen addObject:item.title.lowercaseString];
-  for(NSString* word in self.engineWords) if([word.lowercaseString hasPrefix:query.lowercaseString] && ![seen containsObject:word.lowercaseString]) {
-   NSString* target=[SlateSearchServices searchURL:word];
-   if(target) [items addObject:[SlateSuggestion offer:@{@"key":word,@"title":@"",@"kind":@"suggested",@"url":target}]];
+
+ NSDictionary* activeScope=self.activeSearchCard.searchSite;
+ BOOL useRemote=!privateTab && self.engineWordsTab==current && [self.engineWordsProfile isEqual:profile] &&
+  [SlateSearchServices permitsSuggestions:query privateTab:NO siteActive:activeScope!=nil];
+ NSArray<NSString*>* remote=useRemote ? (self.engineWords ?: @[]) : @[];
+ BOOL preventInline=self.activeSearchCard ? self.activeSearchCard.preventInline : self.addressPreventInline;
+
+ NSDictionary* result=[SlateOmniboxServices
+  suggestionsFor:query
+       bookmarks:kept
+        imported:imported
+        openTabs:openTabs
+    currentTabId:current ? [NSString stringWithFormat:@"%llu",(unsigned long long)current] : nil
+      currentUrl:(context && context->url!="about:blank" && !context->url.empty()) ? Text(context->url) : nil
+          remote:remote
+       scopeHost:activeScope[@"host"]
+       scopeName:activeScope[@"name"]
+   scopeTemplate:activeScope[@"template"]
+         profile:profile
+      privateTab:privateTab
+   preventInline:preventInline];
+
+ NSString* completion=result[@"completion"] ?: @"";
+ self.omniboxCompletion=completion;
+ NSArray* offers=result[@"items"] ?: @[];
+
+ if(!activeScope) {
+  NSString* siteQuery=completion.length ? [query stringByAppendingString:completion] : query;
+  NSDictionary* site=[[SlateSearchServices shared] siteFor:siteQuery profile:profile privateTab:privateTab];
+  if(!site && completion.length) site=[[SlateSearchServices shared] siteFor:query profile:profile privateTab:privateTab];
+  self.activeSearchCard.suggestedSite=site;
+  if(site) {
+   SlateSuggestion* row=[SlateSuggestion search:[@"Search " stringByAppendingString:site[@"name"]] query:query];
+   row.kind=SlateSuggestionKindSite; row.site=site;
+   [items addObject:row];
   }
+ } else {
+  self.activeSearchCard.suggestedSite=nil;
  }
+
+ for(NSDictionary* offer in offers) [items addObject:[SlateSuggestion offer:offer]];
  return items;
 }
 - (NSString*)completionForCard:(SlateOmniboxCard*)card query:(NSString*)query {
  if(self.summoning || card.searchSite) return nil;
- NSMutableArray* offers=[NSMutableArray array];
- for(SlateSuggestion* item in self.suggestions) if(item.payload) [offers addObject:item.payload];
- return [SlateOmniboxServices completionFor:query offers:offers];
+ if(card && card.preventInline) return nil;
+ if(!card && self.addressPreventInline) return nil;
+ return self.omniboxCompletion.length ? self.omniboxCompletion : nil;
+}
+- (NSDictionary<NSString*,NSString*>*)exactSiteScopeForCard:(SlateOmniboxCard*)card query:(NSString*)query {
+ if(self.summoning || card.searchSite) return nil;
+ const auto* tab=model.find([self activeBrowserTab]);
+ BOOL privateTab=tab && tab->incognito;
+ return [[SlateSearchServices shared] exactSiteScopeFor:query profile:self.spacesManager.currentSpaceId ?: @"default" privateTab:privateTab];
+}
+- (NSString*)sanitizeOmniboxPaste:(NSString*)text {
+ return [SlateSearchServices sanitizePaste:text];
+}
+- (NSDictionary<NSString*,NSString*>*)classifyOmniboxPaste:(NSString*)text {
+ return [SlateSearchServices classifyPaste:text];
+}
+- (void)performOmniboxPasteAction:(NSDictionary<NSString*,NSString*>*)action card:(SlateOmniboxCard*)card {
+ NSString* kind=action[@"kind"];
+ NSString* value=action[@"value"];
+ if(!value.length) return;
+ NSString* url=[kind isEqual:@"go"] ? value : [SlateSearchServices searchURL:value];
+ if(!url.length) return;
+ card.searchSite=nil; [card setText:@"" selectAll:NO];
+ [self hideSuggestions]; [self dismissOmniboxOverlay];
+ SlateDetachedTabWindow* detached=[self detachedTabForWindow:card.window];
+ if(detached) [self navigateDetachedTab:detached.tabId toURL:url.UTF8String];
+ else { self.address.stringValue=url; [self navigate:nil]; }
+}
+- (void)removeVisitedSuggestionURL:(NSString*)url {
+ if(!url.length) return;
+ NSString* profile=self.spacesManager.currentSpaceId ?: @"default";
+ [SlateOmniboxServices deleteHistory:url profile:profile];
+ SlateOmniboxCard* card=self.activeSearchCard;
+ if(card) {
+  [self showSuggestionsForCard:card query:card.typedText];
+ } else if(self.address.currentEditor) {
+  [self fetchSuggestions];
+ }
+}
+- (BOOL)deleteSelectedSuggestion {
+ if(!self.suggestPanel.visible || self.suggestHighlight<0 || self.suggestHighlight>=(NSInteger)self.suggestions.count) return NO;
+ SlateSuggestion* item=self.suggestions[(NSUInteger)self.suggestHighlight];
+ if(![item.payload[@"visited"] isEqual:@"1"] || item.kind==SlateSuggestionKindOpen) return NO;
+ NSString* url=item.payload[@"url"];
+ if(!url.length) return NO;
+ NSInteger prevHighlight=self.suggestHighlight;
+ [self removeVisitedSuggestionURL:url];
+ if(self.suggestions.count) {
+  self.suggestHighlight=MIN(prevHighlight,(NSInteger)self.suggestions.count-1);
+  [self applySuggestionHighlight];
+ }
+ return YES;
+}
+- (void)jumpSuggestionToEdge:(BOOL)toEnd {
+ if(!self.suggestPanel.visible || !self.suggestions.count) return;
+ NSMutableArray<NSNumber*>* indexes=[NSMutableArray array];
+ for(NSUInteger i=0;i<self.suggestions.count;++i) if(((SlateSuggestion*)self.suggestions[i]).kind!=SlateSuggestionKindSite) [indexes addObject:@(i)];
+ if(!indexes.count) return;
+ self.suggestHighlight=(toEnd ? indexes.lastObject : indexes.firstObject).integerValue;
+ [self applySuggestionHighlight];
+ if(self.suggestHighlight>=0 && self.suggestHighlight<(NSInteger)self.suggestStack.arrangedSubviews.count) {
+  NSView* row=self.suggestStack.arrangedSubviews[(NSUInteger)self.suggestHighlight];
+  [row scrollRectToVisible:row.bounds];
+ }
+}
+- (void)applyRemoteWords:(NSArray<NSString*>*)words query:(NSString*)query field:(NSTextField*)field card:(SlateOmniboxCard*)card tab:(TabId)sourceTab profile:(NSString*)sourceProfile {
+ NSString* current=card ? card.typedText : (self.addressEnding ? self.addressTyped : field.stringValue);
+ const auto* now=model.find([self activeBrowserTab]);
+ if(self.summoning || !field.currentEditor || !field.window.isKeyWindow || ![current isEqual:query] || !now || now->incognito || now->id!=sourceTab || ![(self.spacesManager.currentSpaceId ?: @"default") isEqual:sourceProfile]) return;
+ NSInteger picked=self.suggestHighlight;
+ if(picked>=0 && picked<(NSInteger)self.suggestions.count && ((SlateSuggestion*)self.suggestions[picked]).kind==SlateSuggestionKindSuggested) return;
+ self.engineWords=words; self.engineWordsTab=sourceTab; self.engineWordsProfile=sourceProfile;
+ NSArray* rows=[self localSuggestionsFor:query];
+ [self showSuggestionList:rows fromHomeSearch:field==[self homeSearchField]];
+ if(picked>=0 && picked<(NSInteger)rows.count) { self.suggestHighlight=picked; [self applySuggestionHighlight]; }
+}
+- (void)flushPendingRemoteSuggestions {
+ NSArray<NSString*>* words=self.pendingRemoteWords;
+ NSString* query=self.pendingRemoteQuery;
+ NSTextField* field=self.pendingRemoteField;
+ SlateOmniboxCard* card=self.pendingRemoteCard;
+ self.pendingRemoteWords=nil; self.pendingRemoteQuery=nil; self.pendingRemoteField=nil; self.pendingRemoteCard=nil;
+ if(!words || !query.length || !field) return;
+ [self applyRemoteWords:words query:query field:field card:card tab:[self activeBrowserTab] profile:self.spacesManager.currentSpaceId ?: @"default"];
 }
 - (NSImage*)cachedOmniboxIcon:(NSString*)raw {
  NSString* host=[NSURL URLWithString:[raw containsString:@"://"] ? raw : [@"https://" stringByAppendingString:raw ?: @""]].host.lowercaseString;
@@ -14351,24 +17738,18 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  NSString* sourceProfile=[self.spacesManager.currentSpaceId copy] ?: @"default";
  const auto* tab=model.find(sourceTab);
  BOOL privateTab=!tab || tab->incognito;
+ self.pendingRemoteWords=nil; self.pendingRemoteQuery=nil; self.pendingRemoteField=nil; self.pendingRemoteCard=nil;
  if(self.summoning) { [[SlateSearchServices shared] stop]; self.engineWords=@[]; return; }
  __weak SlateDelegate* weakSelf=self; __weak NSTextField* weakField=field; __weak SlateOmniboxCard* weakCard=card;
  [[SlateSearchServices shared] suggest:query privateTab:privateTab siteActive:card.searchSite!=nil completion:^(NSArray<NSString*>* words) {
-  SlateDelegate* owner=weakSelf; NSTextField* field=weakField; SlateOmniboxCard* card=weakCard;
-  NSString* current=card ? card.typedText : (owner.addressEnding ? owner.addressTyped : field.stringValue);
-  const auto* now=model.find([owner activeBrowserTab]);
-  if(!owner || owner.summoning || !field.currentEditor || !field.window.isKeyWindow || ![current isEqual:query] || !now || now->incognito || now->id!=sourceTab || ![(owner.spacesManager.currentSpaceId ?: @"default") isEqual:sourceProfile]) return;
-  NSInteger picked=owner.suggestHighlight;
-  if(picked>=0 && picked<(NSInteger)owner.suggestions.count && ((SlateSuggestion*)owner.suggestions[picked]).kind==SlateSuggestionKindSuggested) return;
-  owner.engineWords=words; owner.engineWordsTab=sourceTab; owner.engineWordsProfile=sourceProfile;
-  NSMutableArray* rows=[[owner localSuggestionsFor:query] mutableCopy]; NSMutableSet* seen=[NSMutableSet set];
-  for(SlateSuggestion* item in rows) [seen addObject:item.title.lowercaseString];
-  for(NSString* word in words) if(![seen containsObject:word.lowercaseString]) {
-   NSString* target=[SlateSearchServices searchURL:word];
-   if(target) [rows addObject:[SlateSuggestion offer:@{@"key":word,@"title":@"",@"kind":@"suggested",@"url":target}]];
+  SlateDelegate* owner=weakSelf; NSTextField* f=weakField; SlateOmniboxCard* c=weakCard;
+  if(!owner || !f) return;
+  // Steady rows under pointer: defer remote re-layout while user hovers the list
+  if(owner.suggestStack.pointerInside) {
+   owner.pendingRemoteWords=words; owner.pendingRemoteQuery=query; owner.pendingRemoteField=f; owner.pendingRemoteCard=c;
+   return;
   }
-  [owner showSuggestionList:rows fromHomeSearch:field==[owner homeSearchField]];
-  owner.suggestHighlight=picked; [owner applySuggestionHighlight];
+  [owner applyRemoteWords:words query:query field:f card:c tab:sourceTab profile:sourceProfile];
  }];
 }
 - (void)fetchHomeSearchSuggestions {
@@ -14392,6 +17773,20 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 - (void)pickSuggestion:(id)item {
  SlateSuggestion* suggestion=[item isKindOfClass:SlateSuggestion.class] ? item : nil;
  if(!suggestion) return;
+ NSEventModifierFlags mods=NSApp.currentEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+ BOOL newBgTab=(mods & NSEventModifierFlagCommand)!=0 && !self.summoning;
+ BOOL newFgTab=(mods & NSEventModifierFlagOption)!=0 && !self.summoning;
+
+ if(suggestion.kind==SlateSuggestionKindCalc) {
+  NSString* val=suggestion.payload[@"value"] ?: suggestion.title;
+  if(val.length) {
+   [NSPasteboard.generalPasteboard clearContents];
+   [NSPasteboard.generalPasteboard setString:val forType:NSPasteboardTypeString];
+  }
+  [self.activeSearchCard setText:@"" selectAll:NO]; self.activeSearchCard.searchSite=nil;
+  [self hideSuggestions]; [self dismissOmniboxOverlay]; self.summoning=NO;
+  return;
+ }
  if(suggestion.kind==SlateSuggestionKindCommand) {
   [self.activeSearchCard setText:@"" selectAll:NO]; self.activeSearchCard.searchSite=nil;
   [self hideSuggestions]; [self dismissOmniboxOverlay]; self.summoning=NO;
@@ -14400,42 +17795,50 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  if(suggestion.kind==SlateSuggestionKindSite) {
   SlateOmniboxCard* card=self.activeSearchCard;
   if(!card) { [self focusAddress:nil]; card=self.omniboxOverlay.card ?: self.homeBoard.omniboxCard; }
-  [card activateSite:suggestion.site]; self.activeSearchCard=card; return;
+  [card activateSite:suggestion.site restoreText:card.typedText]; self.activeSearchCard=card; return;
  }
- if(suggestion.kind==SlateSuggestionKindOpen && suggestion.tabId!=0) {
+ if(suggestion.kind==SlateSuggestionKindOpen && suggestion.tabId!=0 && !newBgTab && !newFgTab) {
   self.summoning=NO;
   [self activateTab:suggestion.tabId];
   [self hideSuggestions];
   [self dismissOmniboxOverlay];
   return;
  }
- if(!suggestion.query.length) return;
+ if(!suggestion.query.length && !suggestion.payload[@"url"].length) return;
  NSString* destination=suggestion.payload[@"url"] ?: suggestion.query;
  const auto target=ResolveSearchAddress(destination.UTF8String ?: "", YES, suggestion.payload[@"url"] ? nil : self.activeSearchCard.searchSite[@"template"]);
- if(target.kind==slate::InputKind::Invalid) { NSBeep(); return; }
+ if(target.kind==slate::InputKind::Invalid || target.url.empty()) { NSBeep(); return; }
+ const TabId previous=[self activeBrowserTab];
+ const auto* source=model.find(previous);
+ BOOL privateTab=source && source->incognito;
  SlateDetachedTabWindow* detached=[self detachedTabForWindow:self.activeSearchCard.window];
+ [self.activeSearchCard setText:@"" selectAll:NO];
+ self.activeSearchCard.searchSite=nil;
+ [self hideSuggestions];
+ [self dismissOmniboxOverlay];
+ if(newBgTab || newFgTab) {
+  [self openUrl:Text(target.url) incognito:privateTab];
+  if(newBgTab && !newFgTab && !(mods & NSEventModifierFlagShift)) [self activateTab:previous];
+  return;
+ }
  if(detached) {
-  self.activeSearchCard.searchSite=nil;
-  [self hideSuggestions];
   [self navigateDetachedTab:detached.tabId toURL:target.url];
   return;
  }
- [self.activeSearchCard setText:@"" selectAll:NO];
  self.address.stringValue=Text(target.url);
- self.activeSearchCard.searchSite=nil;
  self.addressDirty=YES;
- [self dismissOmniboxOverlay];
  [self navigate:nil];
 }
 - (void)moveSuggestion:(NSInteger)delta {
  if(!self.suggestPanel.visible || !self.suggestions.count) return;
  NSMutableArray<NSNumber*>* indexes=[NSMutableArray array];
  for(NSUInteger i=0;i<self.suggestions.count;++i) if(((SlateSuggestion*)self.suggestions[i]).kind!=SlateSuggestionKindSite) [indexes addObject:@(i)];
+ if(!indexes.count) return;
  NSInteger current=[indexes indexOfObject:@(self.suggestHighlight)]; if(current==NSNotFound) current=-1;
- NSInteger next=[SlateOmniboxServices nextSelection:current count:indexes.count step:delta];
+ NSInteger next=[SlateOmniboxServices walkWrapping:current count:indexes.count step:delta];
  self.suggestHighlight=next<0 ? -1 : indexes[next].integerValue;
  [self applySuggestionHighlight];
- if(self.suggestHighlight>=0) {
+ if(self.suggestHighlight>=0 && self.suggestHighlight<(NSInteger)self.suggestStack.arrangedSubviews.count) {
   NSView* row=self.suggestStack.arrangedSubviews[self.suggestHighlight]; [row scrollRectToVisible:row.bounds];
  }
 }
@@ -14913,18 +18316,62 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
 
 - (void)dragMoveTab:(TabId)tabId toPoint:(NSPoint)localPoint {
  if (!tabId || workspace.member(tabId)) return;
- for (NSView* view in self.tabPills.arrangedSubviews) {
+ const auto* draggedTab = model.find(tabId);
+ if (!draggedTab) return;
+ const BOOL draggedPinned = draggedTab->pinned;
+ const std::string draggedGroup = draggedTab->group_id;
+ SlateTabPill* draggedPill = [self pillViewForTabId:tabId];
+ const CGFloat draggedCenterX = draggedPill
+  ? NSMidX([self.tabCluster convertRect:draggedPill.frame fromView:draggedPill.superview])
+  : localPoint.x;
+
+ NSArray<NSView*>* views = self.tabPills.arrangedSubviews;
+ for (NSView* view in views) {
+  if ([view isKindOfClass:SlateTabGroupPill.class]) {
+   if (draggedPinned) continue;
+   SlateTabGroupPill* gPill = (SlateTabGroupPill*)view;
+   NSRect gFrame = [self.tabCluster convertRect:gPill.frame fromView:gPill.superview];
+   if (!NSPointInRect(localPoint, NSInsetRect(gFrame, -2, -4))) continue;
+   const std::string targetGid = gPill.groupId.UTF8String ?: "";
+   if (targetGid.empty()) continue;
+   if (draggedGroup != targetGid) {
+    // Dragging an unpinned tab onto a group pill adds it to that group and expands it.
+    model.set_tab_group(tabId, targetGid);
+    model.place_group_contiguous(targetGid);
+    model.set_group_collapsed(targetGid, false);
+    [self rebuildTabStrip];
+    [self scheduleSave];
+    return;
+   }
+   // Dragging a grouped tab left past its own group pill pulls it out in front of the group.
+   if (localPoint.x < NSMinX(gFrame) + 8.0) {
+    TabId firstInGroup = 0;
+    for (const auto& t : model.tabs()) {
+     if (!t.pinned && !self.detachedTabs[@(t.id)] && t.group_id == targetGid && t.id != tabId) {
+      firstInGroup = t.id;
+      break;
+     }
+    }
+    model.set_tab_group(tabId, "");
+    if (firstInGroup) model.move_tab_before(tabId, firstInGroup);
+    [self rebuildTabStrip];
+    [self scheduleSave];
+    return;
+   }
+   continue;
+  }
+
   if (![view isKindOfClass:SlateTabPill.class]) continue;
   SlateTabPill* pill = (SlateTabPill*)view;
   if (pill.tabId == tabId) continue;
 
   NSRect pillFrame = [self.tabCluster convertRect:pill.frame fromView:pill.superview];
   if (NSPointInRect(localPoint, NSInsetRect(pillFrame, -4, -4))) {
-   const auto* draggedTab = model.find(tabId);
    const auto* targetTab = model.find(pill.tabId);
-   if (!draggedTab || !targetTab) return;
+   if (!targetTab) return;
+   if (draggedPinned != targetTab->pinned) continue;
+   const std::string targetGroup = targetTab->group_id;
 
-   CGFloat draggedCenterX = NSMidX([self.tabCluster convertRect:[self pillViewForTabId:tabId].frame fromView:self.tabPills]);
    if (localPoint.x > draggedCenterX) {
     TabId nextTabId = 0;
     BOOL foundTarget = NO;
@@ -14939,9 +18386,109 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
    } else {
     model.move_tab_before(tabId, pill.tabId);
    }
+
+   if (!draggedPinned) {
+    if (!targetGroup.empty() && draggedGroup != targetGroup) {
+     model.set_tab_group(tabId, targetGroup);
+     model.place_group_contiguous(targetGroup);
+    } else if (targetGroup.empty() && !draggedGroup.empty()) {
+     model.set_tab_group(tabId, "");
+    }
+   }
    [self rebuildTabStrip];
    [self scheduleSave];
+   return;
+  }
+ }
+
+ // Pulling a grouped tab past the right edge of the strip ungroups it cleanly at the end.
+ if (!draggedPinned && !draggedGroup.empty() && views.count > 0) {
+  NSView* lastView = views.lastObject;
+  NSRect lastFrame = [self.tabCluster convertRect:lastView.frame fromView:lastView.superview];
+  if (localPoint.x > NSMaxX(lastFrame) + 8.0) {
+   model.set_tab_group(tabId, "");
+   model.move_tab_before(tabId, 0);
+   [self rebuildTabStrip];
+   [self scheduleSave];
+  }
+ }
+}
+
+- (void)dragMoveGroup:(NSString*)groupId toPoint:(NSPoint)localPoint {
+ if (!groupId.length) return;
+ const std::string gid = groupId.UTF8String;
+ if (!model.find_group(gid)) return;
+
+ NSArray<NSView*>* views = self.tabPills.arrangedSubviews;
+ SlateTabGroupPill* draggedPill = nil;
+ for (NSView* view in views) {
+  if ([view isKindOfClass:SlateTabGroupPill.class] && [((SlateTabGroupPill*)view).groupId isEqualToString:groupId]) {
+   draggedPill = (SlateTabGroupPill*)view;
    break;
+  }
+ }
+ if (!draggedPill) return;
+ const CGFloat draggedCenterX = NSMidX([self.tabCluster convertRect:draggedPill.frame fromView:draggedPill.superview]);
+
+ const auto ordered = [self orderedIds];
+ auto firstTabOfGroup = [&](const std::string& g) -> TabId {
+  for (TabId tid : ordered) {
+   const auto* t = model.find(tid);
+   if (t && !t->pinned && t->group_id == g) return tid;
+  }
+  return 0;
+ };
+ auto tabAfterGroup = [&](const std::string& g) -> TabId {
+  BOOL seenGroup = NO;
+  for (TabId tid : ordered) {
+   const auto* t = model.find(tid);
+   if (!t || t->pinned) continue;
+   if (t->group_id == g) { seenGroup = YES; continue; }
+   if (seenGroup && t->group_id != gid) return tid;
+  }
+  return 0;
+ };
+
+ for (NSView* view in views) {
+  if ([view isKindOfClass:SlateTabGroupPill.class]) {
+   SlateTabGroupPill* other = (SlateTabGroupPill*)view;
+   if ([other.groupId isEqualToString:groupId]) continue;
+   NSRect frame = [self.tabCluster convertRect:other.frame fromView:other.superview];
+   if (!NSPointInRect(localPoint, NSInsetRect(frame, -4, -4))) continue;
+   const std::string otherGid = other.groupId.UTF8String ?: "";
+   const TabId beforeId = (localPoint.x > draggedCenterX) ? tabAfterGroup(otherGid) : firstTabOfGroup(otherGid);
+   if (model.move_group_before(gid, beforeId)) {
+    [self rebuildTabStrip];
+    [self scheduleSave];
+   }
+   return;
+  }
+  if ([view isKindOfClass:SlateTabPill.class]) {
+   SlateTabPill* pill = (SlateTabPill*)view;
+   const auto* targetTab = model.find(pill.tabId);
+   if (!targetTab || targetTab->pinned || targetTab->group_id == gid) continue;
+   NSRect frame = [self.tabCluster convertRect:pill.frame fromView:pill.superview];
+   if (!NSPointInRect(localPoint, NSInsetRect(frame, -4, -4))) continue;
+   TabId beforeId = 0;
+   if (!targetTab->group_id.empty()) {
+    beforeId = (localPoint.x > draggedCenterX) ? tabAfterGroup(targetTab->group_id) : firstTabOfGroup(targetTab->group_id);
+   } else if (localPoint.x > draggedCenterX) {
+    BOOL found = NO;
+    for (TabId tid : ordered) {
+     if (found) {
+      const auto* nt = model.find(tid);
+      if (nt && nt->group_id != gid) { beforeId = tid; break; }
+     }
+     if (tid == pill.tabId) found = YES;
+    }
+   } else {
+    beforeId = pill.tabId;
+   }
+   if (model.move_group_before(gid, beforeId)) {
+    [self rebuildTabStrip];
+    [self scheduleSave];
+   }
+   return;
   }
  }
 }
@@ -15334,16 +18881,137 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  else if([command isEqual:@"downloads"]) [self toggleDownloads:nil];
  else if([command isEqual:@"passwords"]) [self showPasswordsPanel:nil];
  else if([command isEqual:@"toggleSidebar"]) [self toggleTabsReveal:nil];
+ else if([command isEqual:@"reload"]) [self reload:nil];
+ else if([command isEqual:@"clearHistory"]) {
+  NSString* profile=self.spacesManager.currentSpaceId ?: @"default";
+  [SlateOmniboxServices clearHistoryWithProfile:profile];
+  if([self.importedHistorySpace isEqual:profile]) importedHistory.clear();
+ }
+ else if([command isEqual:@"splitView"]) {
+  const TabId selected=model.selected();
+  if(selected) {
+   try {
+    const TabId empty=model.add("about:blank");
+    [self openSplitWithTab:empty side:slate::SplitSide::Right base:selected];
+   } catch(const std::exception&) { NSBeep(); }
+  }
+ }
+ else if([command isEqual:@"muteTab"]) [self toggleTabMute:[self activeBrowserTab]];
+ else if([command isEqual:@"pinTab"]) [self togglePin:nil];
+ else if([command isEqual:@"closeTab"]) [self closeTab:nil];
+ else if([command isEqual:@"reopenTab"]) [self reopenClosedTab:nil];
+ else if([command isEqual:@"findInPage"]) [self findInPage:nil];
+}
+- (void)pushHistoryToTab:(TabId)identifier {
+ WKWebView* web = [self webViewForTab:identifier];
+ if(!web || ![web.URL.scheme.lowercaseString isEqualToString:@"slate"]) return;
+ NSString* profile = self.spacesManager.currentSpaceId ?: @"default";
+ NSArray<NSDictionary*>* live = [SlateOmniboxServices historyRecordsWithProfile:profile] ?: @[];
+ NSMutableArray<NSDictionary*>* combined = [live mutableCopy];
+ NSMutableSet<NSString*>* seen = [NSMutableSet set];
+ for(NSDictionary* rec in live) if([rec[@"url"] isKindOfClass:NSString.class]) [seen addObject:rec[@"url"]];
+ if([self.importedHistorySpace isEqual:profile]) {
+  for(const auto& item : importedHistory) {
+   NSString* url = Text(item.url);
+   if(!url.length || [seen containsObject:url]) continue;
+   [seen addObject:url];
+   NSURL* parsed = [NSURL URLWithString:url];
+   NSString* host = parsed.host.lowercaseString ?: @"";
+   if([host hasPrefix:@"www."]) host = [host substringFromIndex:4];
+   [combined addObject:@{
+    @"url": url,
+    @"key": [SlateSearchServices editable:url],
+    @"title": Text(item.title),
+    @"host": host,
+    @"visits": @1,
+    @"timestampMs": @0,
+    @"isSearch": @NO,
+    @"searchQuery": @""
+   }];
+   if(combined.count >= 2500) break;
+  }
+ }
+ NSData* data = [NSJSONSerialization dataWithJSONObject:combined options:0 error:nil];
+ NSString* json = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"[]";
+ NSString* js = [NSString stringWithFormat:@"if(window.__slateHistoryReceive)window.__slateHistoryReceive(%@);", json];
+ [web evaluateJavaScript:js completionHandler:nil];
+}
+- (void)handleHistoryPageMessage:(NSString*)op payload:(NSString*)payloadJson forTab:(TabId)identifier {
+ NSData* data = [payloadJson dataUsingEncoding:NSUTF8StringEncoding];
+ NSDictionary* msg = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+ if(![msg isKindOfClass:NSDictionary.class]) msg = @{};
+ NSString* profile = self.spacesManager.currentSpaceId ?: @"default";
+
+ if([op isEqualToString:@"list"]) {
+  [self pushHistoryToTab:identifier];
+  return;
+ }
+ if([op isEqualToString:@"deleteOne"]) {
+  NSString* url = [msg[@"url"] isKindOfClass:NSString.class] ? msg[@"url"] : @"";
+  if(url.length) {
+   [SlateOmniboxServices deleteHistory:url profile:profile];
+   if([self.importedHistorySpace isEqual:profile]) {
+    std::string target = url.UTF8String;
+    importedHistory.erase(std::remove_if(importedHistory.begin(), importedHistory.end(),
+      [&](const auto& e) { return e.url == target; }), importedHistory.end());
+   }
+  }
+  return;
+ }
+ if([op isEqualToString:@"deleteBatch"]) {
+  NSArray* urls = [msg[@"urls"] isKindOfClass:NSArray.class] ? msg[@"urls"] : @[];
+  if(urls.count) {
+   (void)[SlateOmniboxServices deleteHistoryBatch:urls profile:profile];
+   if([self.importedHistorySpace isEqual:profile]) {
+    NSSet* set = [NSSet setWithArray:urls];
+    importedHistory.erase(std::remove_if(importedHistory.begin(), importedHistory.end(),
+      [&](const auto& e) { return [set containsObject:Text(e.url)]; }), importedHistory.end());
+   }
+  }
+  return;
+ }
+ if([op isEqualToString:@"deleteRange"]) {
+  NSString* range = [msg[@"range"] isKindOfClass:NSString.class] ? msg[@"range"] : @"";
+  if([range isEqualToString:@"all"]) {
+   [SlateOmniboxServices clearHistoryWithProfile:profile];
+   if([self.importedHistorySpace isEqual:profile]) importedHistory.clear();
+  } else {
+   double seconds = [msg[@"seconds"] respondsToSelector:@selector(doubleValue)] ? [msg[@"seconds"] doubleValue] : 0;
+   if(seconds > 0) (void)[SlateOmniboxServices deleteHistorySince:seconds profile:profile];
+  }
+  [self pushHistoryToTab:identifier];
+  return;
+ }
+ if([op isEqualToString:@"open"]) {
+  NSString* url = [msg[@"url"] isKindOfClass:NSString.class] ? msg[@"url"] : @"";
+  BOOL newTab = [msg[@"newTab"] boolValue];
+  if(!url.length) return;
+  if(newTab) {
+   [self openUrl:url];
+  } else {
+   auto it = runtimes.find(identifier);
+   if(it != runtimes.end() && it->second.engine) {
+    model.update(identifier, url.UTF8String, {});
+    it->second.engine->navigate(url.UTF8String);
+    [self refresh];
+    [self scheduleSave];
+   } else {
+    [self openUrl:url];
+   }
+  }
+ }
 }
 - (void)showHistory:(id)sender {
- __weak SlateDelegate* weakSelf=self;
- NSMutableArray* imported=[NSMutableArray array];
- if([self.importedHistorySpace isEqual:self.spacesManager.currentSpaceId ?: @"default"]) for(const auto& item:importedHistory) {
-  [imported addObject:@{@"url":Text(item.url),@"title":Text(item.title)}];
-  if(imported.count>=2000) break;
+ (void)sender;
+ // Reuse an already-open slate://history tab in the current Space if present.
+ for(const auto& tab : model.tabs()) {
+  if(tab.url == "slate://history" || tab.url == "about:history") {
+   [self activateTab:tab.id];
+   [self pushHistoryToTab:tab.id];
+   return;
+  }
  }
- NSString* historyProfile=self.spacesManager.currentSpaceId ?: @"default";
- [SlateOmniboxHistoryPanel showWithProfile:historyProfile imported:imported open:^(NSString* url) { [weakSelf openUrl:url]; } clear:^{ if([weakSelf.importedHistorySpace isEqual:historyProfile]) importedHistory.clear(); }];
+ [self openUrl:@"slate://history"];
 }
 - (void)omniboxOverlayDidDismiss:(SlateOmniboxOverlay*)overlay {
  self.summoning=NO; self.summonCycling=NO;
@@ -15378,6 +19046,10 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  self.suggestStack.alignment=NSLayoutAttributeLeading; self.suggestStack.spacing=0;
  self.suggestStack.edgeInsets=NSEdgeInsetsMake(6,6,6,6);
  self.suggestStack.distribution=NSStackViewDistributionFill;
+ __weak SlateDelegate* weakSelf=self;
+ self.suggestStack.onPointerChange=^(BOOL inside) {
+  if(!inside) [weakSelf flushPendingRemoteSuggestions];
+ };
  offersScroll.documentView=self.suggestStack;
  [paletteRoot addSubview:offersScroll];
  self.suggestPanel=[[SlateSuggestPanel alloc] initWithContentRect:NSMakeRect(0,0,560,46)
@@ -15421,13 +19093,62 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  [self.suggestStack layoutSubtreeIfNeeded];
 }
 - (void)submitOmniboxCard:(SlateOmniboxCard*)card {
- NSEventModifierFlags modifiers=NSApp.currentEvent.modifierFlags;
- BOOL aside=(modifiers & NSEventModifierFlagCommand) && !self.summoning;
- BOOL front=(modifiers & NSEventModifierFlagShift)!=0;
+ NSEventModifierFlags modifiers=NSApp.currentEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+ BOOL hasCmd=(modifiers & NSEventModifierFlagCommand)!=0 && !self.summoning;
+ BOOL hasShift=(modifiers & NSEventModifierFlagShift)!=0;
+ BOOL hasOpt=(modifiers & NSEventModifierFlagOption)!=0 && !self.summoning;
+ BOOL hasCtrl=(modifiers & NSEventModifierFlagControl)!=0 && !self.summoning;
+
+ // Shift+Cmd+Enter forces verbatim search of typed text (bypasses inline completion & URL fixup)
+ if(hasCmd && hasShift && !card.searchSite) {
+  NSString* rawTyped=[card.typedText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+  NSString* searchUrl=rawTyped.length ? [SlateSearchServices searchURL:rawTyped] : nil;
+  if(!searchUrl.length) { [card shake]; return; }
+  card.searchSite=nil; [card setText:@"" selectAll:NO];
+  [self hideSuggestions]; [self dismissOmniboxOverlay];
+  SlateDetachedTabWindow* detached=[self detachedTabForWindow:card.window];
+  if(detached) [self navigateDetachedTab:detached.tabId toURL:searchUrl.UTF8String];
+  else { self.address.stringValue=searchUrl; [self navigate:nil]; }
+  return;
+ }
+
+ // Ctrl+Enter wraps a single bare word as https://www.<word>.com/
+ if(hasCtrl && !card.searchSite) {
+  NSString* wrapped=[SlateSearchServices wrapDotCom:card.typedText];
+  if(wrapped.length) {
+   card.searchSite=nil; [card setText:@"" selectAll:NO];
+   [self hideSuggestions]; [self dismissOmniboxOverlay];
+   SlateDetachedTabWindow* detached=[self detachedTabForWindow:card.window];
+   if(detached) [self navigateDetachedTab:detached.tabId toURL:wrapped.UTF8String];
+   else { self.address.stringValue=wrapped; [self navigate:nil]; }
+   return;
+  }
+ }
+
+ BOOL newTab=(hasCmd || hasOpt);
+ BOOL inForeground=hasOpt || (hasCmd && hasShift);
  SlateSuggestion* picked=self.suggestPanel.visible && self.suggestHighlight>=0 && self.suggestHighlight<(NSInteger)self.suggestions.count ? self.suggestions[self.suggestHighlight] : nil;
- if(!picked) for(SlateSuggestion* item in self.suggestions) if(item.kind==SlateSuggestionKindCommand) { picked=item; break; }
- if(picked && (picked.kind==SlateSuggestionKindOpen || picked.kind==SlateSuggestionKindCommand || !aside)) { [self pickSuggestion:picked]; return; }
- NSString* text=picked ? (picked.payload[@"url"] ?: picked.query) : card.field.stringValue;
+
+ // When no row is explicitly highlighted, pick the default row (Row 0, skipping any Site chip offer row)
+ if(!picked && self.suggestPanel.visible && !card.searchSite) {
+  for(SlateSuggestion* item in self.suggestions) {
+   if(item.kind!=SlateSuggestionKindSite) { picked=item; break; }
+  }
+ }
+
+ if(picked) {
+  if(picked.kind==SlateSuggestionKindCalc || picked.kind==SlateSuggestionKindCommand || picked.kind==SlateSuggestionKindCreate) {
+   [self pickSuggestion:picked]; return;
+  }
+  if(picked.kind==SlateSuggestionKindOpen && !newTab) {
+   [self pickSuggestion:picked]; return;
+  }
+  if(!newTab) {
+   [self pickSuggestion:picked]; return;
+  }
+ }
+
+ NSString* text=picked ? (picked.payload[@"url"] ?: picked.query) : (card.searchSite ? card.typedText : card.field.stringValue);
  if(!text.length && self.summoning) { [self dismissOmniboxOverlay]; return; }
  const auto target=ResolveSearchAddress(text.UTF8String ?: "",YES,picked.payload[@"url"] ? nil : card.searchSite[@"template"]);
  if(target.kind==slate::InputKind::Invalid || target.url.empty()) { [card shake]; return; }
@@ -15435,9 +19156,9 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  SlateDetachedTabWindow* detached=[self detachedTabForWindow:card.window];
  card.searchSite=nil; [card setText:@"" selectAll:NO];
  [self hideSuggestions]; [self dismissOmniboxOverlay];
- if(aside) {
+ if(newTab) {
   [self openUrl:Text(target.url) incognito:privateTab];
-  if(!front) [self activateTab:previous];
+  if(!inForeground) [self activateTab:previous];
  } else if(detached) [self navigateDetachedTab:detached.tabId toURL:target.url];
  else {
   self.address.stringValue=Text(target.url); [self navigate:nil];
@@ -15453,13 +19174,34 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
  }
  if(notification.object!=self.address) return;
  [SlateSiteCardPanel hide]; self.activeSearchCard=nil;
- self.addressDirty=YES; self.addressTyped=self.address.stringValue; self.addressEnding=nil;
- [self fetchSuggestions];
+ NSString* oldTyped=self.addressTyped ?: @"";
+ NSString* oldFull=[oldTyped stringByAppendingString:self.addressEnding ?: @""];
+ NSString* next=self.address.stringValue ?: @"";
+ BOOL looksLikePaste=([next rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location!=NSNotFound) ||
+  (next.length>oldTyped.length+1 && ![next isEqualToString:oldFull] && ![next isEqualToString:self.addressPrevField]);
+ if(looksLikePaste) {
+  NSString* cleaned=[SlateSearchServices sanitizePaste:next];
+  if(cleaned.length && ![cleaned isEqualToString:next]) {
+   next=cleaned;
+   self.address.stringValue=next;
+   NSTextView* ed=(NSTextView*)self.address.currentEditor;
+   if([ed isKindOfClass:NSTextView.class]) ed.selectedRange=NSMakeRange(next.length,0);
+  }
+ }
+ BOOL trailingSpace=next.length>0 && [NSCharacterSet.whitespaceCharacterSet characterIsMember:[next characterAtIndex:next.length-1]];
  NSTextView* editor=(NSTextView*)self.address.currentEditor;
- if(!self.addressDeleting && !editor.hasMarkedText) {
+ BOOL marked=[editor isKindOfClass:NSTextView.class] && editor.hasMarkedText;
+ BOOL caretAtEnd=![editor isKindOfClass:NSTextView.class] || (editor.selectedRange.length==0 && editor.selectedRange.location==next.length);
+ self.addressPreventInline=self.addressDeleting || looksLikePaste || trailingSpace || !caretAtEnd || marked || (next.length<oldFull.length && [oldFull hasPrefix:next]);
+ self.addressDirty=YES; self.addressTyped=next; self.addressPrevField=next; self.addressEnding=nil;
+ [self fetchSuggestions];
+ if(!self.addressPreventInline && !marked) {
   NSString* suffix=[self completionForCard:nil query:self.addressTyped];
   if(suffix.length) {
-   self.addressEnding=suffix; self.address.stringValue=[self.addressTyped stringByAppendingString:suffix];
+   self.addressEnding=suffix;
+   NSString* combined=[self.addressTyped stringByAppendingString:suffix];
+   self.addressPrevField=combined;
+   self.address.stringValue=combined;
    editor.selectedRange=NSMakeRange(self.addressTyped.length,suffix.length);
   }
  }
@@ -15537,21 +19279,50 @@ static NSImage* LoadHostFaviconFromDisk(NSString* host) {
   }
   return NO;
  }
- if(commandSelector==@selector(deleteBackward:) || commandSelector==@selector(deleteForward:) || commandSelector==@selector(deleteWordForward:)) { self.addressDeleting=YES; return NO; }
- if(commandSelector==@selector(moveRight:) && self.addressEnding.length) { self.addressEnding=nil; self.addressTyped=self.address.stringValue; textView.selectedRange=NSMakeRange(textView.string.length,0); return YES; }
+ if(commandSelector==@selector(deleteBackward:) || commandSelector==@selector(deleteForward:) || commandSelector==@selector(deleteWordForward:) ||
+    commandSelector==@selector(deleteToBeginningOfLine:) || commandSelector==@selector(deleteToEndOfLine:)) { self.addressDeleting=YES; return NO; }
+ if((commandSelector==@selector(moveRight:) || commandSelector==@selector(moveToRightEndOfLine:)) && self.addressEnding.length) {
+  self.addressEnding=nil; self.addressTyped=self.address.stringValue; self.addressPrevField=self.addressTyped;
+  textView.selectedRange=NSMakeRange(textView.string.length,0);
+  [self fetchSuggestions];
+  return YES;
+ }
 
  if(commandSelector==@selector(insertTab:)) {
   const auto* tab=model.find([self activeBrowserTab]);
   NSDictionary* site=[[SlateSearchServices shared] siteFor:self.address.stringValue profile:self.spacesManager.currentSpaceId ?: @"default" privateTab:tab && tab->incognito];
-  if(site) { [self focusAddress:nil]; [self.omniboxOverlay.card activateSite:site]; self.activeSearchCard=self.omniboxOverlay.card; return YES; }
+  if(site) { [self focusAddress:nil]; [self.omniboxOverlay.card activateSite:site restoreText:self.address.stringValue]; self.activeSearchCard=self.omniboxOverlay.card; return YES; }
+  if(self.addressEnding.length) {
+   self.addressEnding=nil; self.addressTyped=self.address.stringValue; self.addressPrevField=self.addressTyped;
+   textView.selectedRange=NSMakeRange(textView.string.length,0);
+   [self fetchSuggestions];
+   return YES;
+  }
  }
 
  if(commandSelector==@selector(moveDown:)) { [self moveSuggestion:1]; return YES; }
  if(commandSelector==@selector(moveUp:)) { [self moveSuggestion:-1]; return YES; }
+ if(commandSelector==@selector(pageUp:) || commandSelector==@selector(scrollPageUp:)) { [self jumpSuggestionToEdge:NO]; return YES; }
+ if(commandSelector==@selector(pageDown:) || commandSelector==@selector(scrollPageDown:)) { [self jumpSuggestionToEdge:YES]; return YES; }
  if(commandSelector==@selector(insertNewline:)) {
+  NSEventModifierFlags mods=NSApp.currentEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+  if((mods & NSEventModifierFlagCommand) && (mods & NSEventModifierFlagShift)) {
+   NSString* q=[self.addressTyped stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+   NSString* u=q.length ? [SlateSearchServices searchURL:q] : nil;
+   if(u.length) { self.address.stringValue=u; [self navigate:nil]; return YES; }
+  }
+  if(mods & NSEventModifierFlagControl) {
+   NSString* wrapped=[SlateSearchServices wrapDotCom:self.addressTyped ?: self.address.stringValue];
+   if(wrapped.length) { self.address.stringValue=wrapped; [self navigate:nil]; return YES; }
+  }
   if(self.suggestPanel.visible && self.suggestHighlight>=0 && self.suggestHighlight<(NSInteger)self.suggestions.count) {
    SlateSuggestion* item=self.suggestions[(NSUInteger)self.suggestHighlight];
    [self pickSuggestion:item]; return YES;
+  }
+  if(self.suggestPanel.visible && self.suggestions.count) {
+   for(SlateSuggestion* item in self.suggestions) {
+    if(item.kind!=SlateSuggestionKindSite) { [self pickSuggestion:item]; return YES; }
+   }
   }
   [self navigate:nil];
   return YES;
@@ -17092,6 +20863,10 @@ static void InstallMenus(SlateDelegate* delegate) {
  NSMenuItem* bmbItem = [view addItemWithTitle:@"Show Bookmarks Bar" action:@selector(toggleBookmarksBar:) keyEquivalent:@"B"];
  bmbItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
  bmbItem.target = delegate;
+ NSMenuItem* chatMenuItem = [view addItemWithTitle:@"ChatGPT Side Panel" action:@selector(toggleChatPanel:) keyEquivalent:@"A"];
+ chatMenuItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+ chatMenuItem.target = delegate;
+ delegate.chatPanelMenuItem = chatMenuItem;
  NSMenuItem* dlMenuItem = [view addItemWithTitle:@"Downloads" action:@selector(toggleDownloads:) keyEquivalent:@"j"];
  dlMenuItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
  dlMenuItem.target = delegate;

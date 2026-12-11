@@ -1,13 +1,41 @@
-# Tab groups in Joel's build
+# Slate Tab Groups
 
-- Right-click any tab → Move to Group → New Group. Slate suggests a name from that tab's website. Keep it or type your own.
-- Right-click a tab → Move to Group → an existing group. The clicked tab moves, even if another tab is selected. Moving a pinned tab into a group unpins it so it is visible in the group.
-- File → Group Tabs by Website organizes two or more ungrouped tabs with the same exact HTTP(S) host. It uses only the current space, skips pinned, private, closing, and detached tabs, and leaves existing groups alone.
-- Right-click a group → Name from Tabs regenerates its name. A group spanning different websites is named Mixed Sites. Custom names otherwise stay unchanged.
-- Click the group heading to collapse or expand it. Delete Group keeps its tabs.
+> **File notes:** Describes Slate's native sidebar tab groups, in-place contiguous ordering, color tinting, inline renaming, drag-and-drop workflows, and persistence across sessions and Spaces.
 
-Names are generated locally, without an AI service, API key, or network request. Subdomains remain separate. Groups use the existing session persistence format.
+Tab Groups let you organize related tabs directly inside the vertical sidebar without leaving your workspace or forcing tabs to the top of the list.
 
-Validation: release app build, signature verification, and seven focused CTest checks (group suggestions, tab lifecycle, bookmark/group model, session persistence, split workspace, tab geometry, sidebar geometry).
+## Organization & Layout
 
-This is a local custom build until its first signed release is published to `codewithjoel/Slate-joelv`. After the configured build is installed, Slate checks that fork's Sparkle feed for updates.
+- **In-Place Contiguous Grouping:** Groups stay in place where their tabs sit rather than jumping above ungrouped tabs. Group members stay contiguous beneath their group header inside a seamless continuous rounded container (`SlateCapsuleRow`).
+- **Active-Tab Peek When Collapsed:** Collapsing a group hides its inactive tabs while keeping the currently active tab (or active Split View pair) visible directly beneath the collapsed header. Switching away to a tab outside the group hides the peeking row automatically.
+- **Color Palette:** Each group supports **None**, **Neutral** (default), or 9 curated tint colors (**Grey**, **Blue**, **Red**, **Yellow**, **Green**, **Pink**, **Purple**, **Cyan**, **Orange**). Colored groups retain a subtle tinted folder icon and container box at rest (both expanded and collapsed); neutral groups reveal their container cleanly when expanded or hovered.
+- **Aligned Header & Hover Controls:** Folder icons and titles align cleanly with ungrouped tab rows. Collapsed groups show a subtle tabular tab count badge; hovering the header reveals rounded `+` (**New Tab in Group**) and `×` (**Close Group**, or Option-click to **Ungroup**) action buttons.
+
+## Drag-and-Drop & Inline Editing
+
+- **Drag Tab onto Tab:** Dropping a tab onto an ungrouped tab creates a new auto-named group in place containing both tabs, with clear drop-target highlight feedback. Dropping a tab onto a grouped tab or group header adds it to that group.
+- **Drag Out to Ungroup:** Dragging a grouped tab into a gap between ungrouped tabs removes it from its group. Groups automatically dissolve when their last tab is closed, pinned, or dragged out.
+- **Drag Group Header to Reorder:** Drag any group header vertically to move the entire group block anywhere in the sidebar.
+- **Inline Rename:** Double-click a group header, choose **Rename** from the context menu, or create a new group via `⌘G` / **Add to New Group** to edit the group title inline inside a high-contrast rounded focus box (`Enter` or focus loss commits; `Esc` cancels). Background tab refreshes never disrupt active typing.
+
+## Menus, Opener Inheritance & Persistence
+
+- **Group Context Menu:** `New Tab in Group`, `Copy All Links`, `Duplicate Group`, `Rename`, `Name from Tabs`, `Color` submenu with color swatches, `Collapse / Expand Group`, `Ungroup`, and `Close Group`.
+- **Tab Context Menu:** `Add to New Group`, `Move to Group` (with color swatches), `Group Tabs by Website`, and `Remove from Group`.
+- **File → Group Tabs by Website:** Organizes two or more ungrouped HTTP(S) tabs sharing an exact host in the current Space (skipping pinned, private, closing, and detached tabs, and leaving existing groups alone).
+- **Name from Tabs:** Regenerates a group's title locally from its tabs (`Mixed Sites` when spanning different websites) without an AI service or network request.
+- **Opener Inheritance:** New popup or link tabs opened from a grouped tab automatically join the opener's group.
+- **Persistence:** Group titles, colors, membership, ordering, and collapsed state persist across restarts in `session.json` (`platform/macos/session_store.mm`) and across Space switches in `spaces.json` (`platform/macos/spaces_manager.mm`).
+
+## Files
+
+```text
+core/resource_controller.h              TabGroup struct (id, title, collapsed, color)
+core/tab_model.h / .cc                  Color updates, contiguous placement, group move, empty-group pruning
+platform/macos/session_store.mm         JSON session persistence for groups and colors
+platform/macos/tab_group_suggestions.mm Local website-based group name suggestions
+platform/macos/main.mm                  SlateGroupHeader, SlateCapsuleRow, drag-and-drop, menus, Space parking
+tests/tab_group_suggestions_tests.mm    Unit tests for local group name suggestions
+tests/tab_model_tests.cc                Unit tests for colors, ordering, and empty-group cleanup
+tests/session_store_tests.mm            Session round-trip tests including group color and collapsed state
+```
